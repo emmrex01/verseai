@@ -1,0 +1,13 @@
+{
+  "name": "UK Vacancy Engine",
+  "dockerComposeFile": "docker-compose.yml",
+  "service": "app",
+  "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
+  "forwardPorts": [5173, 4000],
+  "postCreateCommand": "npm install",
+  "remoteEnv": {
+    "DATABASE_URL": "postgres://postgres:postgres@db:5432/vacancy_engine",
+    "TEST_DATABASE_URL": "postgres://postgres:postgres@db:5432/vacancy_engine_test",
+    "CORS_ORIGINS": "http://localhost:5173"
+  }
+}
