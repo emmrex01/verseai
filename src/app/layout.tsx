@@ -1,10 +1,28 @@
 import type { Metadata, Viewport } from "next";
-import { Inter, Playfair_Display } from "next/font/google";
+import localFont from "next/font/local";
 import { env } from "@/lib/env";
 import "./globals.css";
 
-const playfair = Playfair_Display({ variable: "--font-playfair", subsets: ["latin"], display: "swap" });
-const inter = Inter({ variable: "--font-inter", subsets: ["latin"], display: "swap" });
+const playfair = localFont({
+  src: [
+    { path: "../fonts/playfair-display-latin-700.woff2", weight: "700", style: "normal" },
+    { path: "../fonts/playfair-display-latin-800.woff2", weight: "800", style: "normal" },
+    { path: "../fonts/playfair-display-latin-900.woff2", weight: "900", style: "normal" },
+  ],
+  variable: "--font-playfair",
+  display: "swap",
+});
+
+const inter = localFont({
+  src: [
+    { path: "../fonts/inter-latin-400.woff2", weight: "400", style: "normal" },
+    { path: "../fonts/inter-latin-500.woff2", weight: "500", style: "normal" },
+    { path: "../fonts/inter-latin-600.woff2", weight: "600", style: "normal" },
+    { path: "../fonts/inter-latin-700.woff2", weight: "700", style: "normal" },
+  ],
+  variable: "--font-inter",
+  display: "swap",
+});
 
 export const metadata: Metadata = {
   metadataBase: new URL(env.siteUrl()),
