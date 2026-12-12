@@ -1,7 +1,9 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { validateCsrf } from "@/lib/api/csrf";
+import { getClientIp, hashIp } from "@/lib/api/ip";
 import { getAllowedOrigin } from "@/lib/api/origin";
+import { checkRateLimit } from "@/lib/api/rate-limit";
 
 // ---------------------------------------------------------------------------
 // CORS helpers
@@ -73,6 +75,43 @@ export async function proxy(request: NextRequest) {
       return new NextResponse(JSON.stringify({ error: csrf.reason }), {
         status: 403,
         headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    // Rate limiting: control request frequency per user (authenticated) or
+    // per IP (unauthenticated). This is separate from job concurrency and
+    // AI cost controls, which live in the route handlers.
+    const identifier = data.user
+      ? `user:${data.user.id}`
+      : `ip:${hashIp(getClientIp(request.headers))}`;
+
+    const rateResult = await checkRateLimit(
+      request.nextUrl.pathname,
+      identifier,
+      request.method,
+    );
+
+    if (rateResult.bucket) {
+      response.headers.set("X-RateLimit-Limit", String(rateResult.limit));
+      response.headers.set("X-RateLimit-Remaining", String(Math.max(0, rateResult.limit - rateResult.count)));
+      response.headers.set("X-RateLimit-Reset", String(rateResult.resetAtSeconds));
+    }
+
+    if (!rateResult.allowed) {
+      const status = rateResult.storeError ? 503 : 429;
+      const message = rateResult.storeError
+        ? "Rate limiting is temporarily unavailable. Please try again shortly."
+        : `Too many requests. Please wait ${rateResult.retryAfterSeconds} seconds.`;
+
+      return new NextResponse(JSON.stringify({ error: message, retryAfter: rateResult.retryAfterSeconds }), {
+        status,
+        headers: {
+          "Content-Type": "application/json",
+          "Retry-After": String(rateResult.retryAfterSeconds),
+          "X-RateLimit-Limit": String(rateResult.limit),
+          "X-RateLimit-Remaining": "0",
+          "X-RateLimit-Reset": String(rateResult.resetAtSeconds),
+        },
       });
     }
   }

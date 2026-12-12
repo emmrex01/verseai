@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { env } from "@/lib/env";
+import { getClientIp } from "@/lib/api/ip";
 import { ManuscriptParseError, extensionOf, parseManuscript } from "@/lib/manuscript/parse";
 import { structureManuscript, type SourceBlock } from "@/lib/manuscript/structure";
 import { quickCheck } from "@/lib/analysis/quick-check";
@@ -11,10 +12,6 @@ export const maxDuration = 300;
 const FREE_WORD_LIMIT = 12_000;
 const RUNS_PER_IP_PER_DAY = 2;
 
-function clientIp(request: Request): string {
-  return request.headers.get("x-forwarded-for")?.split(",")[0].trim() || request.headers.get("x-real-ip") || "unknown";
-}
-
 /**
  * Free Plot Hole & Consistency Checker. No account required, so it is capped:
  * first 12,000 words, 2 runs per IP per day, and a global daily spend budget.
@@ -22,7 +19,7 @@ function clientIp(request: Request): string {
  */
 export async function POST(request: Request) {
   const admin = createAdminClient();
-  const ipHash = createHash("sha256").update(env.ipHashSalt() + clientIp(request)).digest("hex");
+  const ipHash = createHash("sha256").update(env.ipHashSalt() + getClientIp(request.headers)).digest("hex");
   const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
 
   const [{ count: ipRuns }, { data: spend }] = await Promise.all([
