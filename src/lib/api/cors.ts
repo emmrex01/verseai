@@ -1,32 +1,15 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { getAllowedOrigin } from "./origin";
 
 /**
- * CORS and CSRF protection for API routes.
+ * CORS protection for API routes.
  *
- * CORS: Only the production origin (from NEXT_PUBLIC_SITE_URL or VERCEL_PROJECT_PRODUCTION_URL)
- * is allowed. All other origins are rejected for credentialed requests.
- *
- * CSRF: Cookie-authenticated requests (anything that isn't the Stripe webhook or free-check)
- * must have an Origin header matching the allowed origin. This prevents cross-site request
- * forgery because browsers always send Origin on cross-origin requests, and attackers cannot
- * spoof it.
+ * Only the configured trusted origin is allowed. All other origins are
+ * rejected for credentialed requests.
  *
  * Usage: Call `corsHeaders(request)` at the top of any API route handler.
  * For preflight: export { OPTIONS } from "@/lib/api/cors";
  */
-
-function getAllowedOrigin(): string {
-  // Explicit site URL takes priority (set in production).
-  if (process.env.NEXT_PUBLIC_SITE_URL) {
-    return process.env.NEXT_PUBLIC_SITE_URL.replace(/\/$/, "");
-  }
-  // Vercel sets this automatically on the production deployment.
-  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
-    return `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`;
-  }
-  // Local development fallback.
-  return "http://localhost:3000";
-}
 
 /**
  * Validate origin and return CORS headers. Returns null if the origin is not allowed

@@ -1,4 +1,5 @@
 import type { NextRequest } from "next/server";
+import { getAllowedOrigin } from "./origin";
 
 /**
  * CSRF protection for cookie-authenticated state-changing requests.
@@ -43,16 +44,6 @@ const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-function getAllowedOrigin(): string {
-  if (process.env.NEXT_PUBLIC_SITE_URL) {
-    return process.env.NEXT_PUBLIC_SITE_URL.replace(/\/$/, "");
-  }
-  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
-    return `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`;
-  }
-  return "http://localhost:3000";
-}
 
 /** Extract the origin from a Referer URL, returning null on failure. */
 function originFromReferer(referer: string): string | null {

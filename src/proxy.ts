@@ -1,16 +1,11 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { validateCsrf } from "@/lib/api/csrf";
+import { getAllowedOrigin } from "@/lib/api/origin";
 
 // ---------------------------------------------------------------------------
-// CORS helpers (inline to avoid import issues in the proxy module)
+// CORS helpers
 // ---------------------------------------------------------------------------
-
-function getAllowedOrigin(): string {
-  if (process.env.NEXT_PUBLIC_SITE_URL) return process.env.NEXT_PUBLIC_SITE_URL.replace(/\/$/, "");
-  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) return `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`;
-  return "http://localhost:3000";
-}
 
 function applyCorsHeaders(request: NextRequest, response: NextResponse): NextResponse | null {
   const origin = request.headers.get("origin");
@@ -92,5 +87,13 @@ export async function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/app/:path*", "/login", "/signup", "/api/((?!stripe/webhook|free-check).*)"],
+  matcher: [
+    "/app/:path*",
+    "/login",
+    "/signup",
+    // Exclude only the exact exempt routes (and their sub-paths) from the proxy.
+    // The negative lookahead requires end-of-string or "/" after the exempt name
+    // so that e.g. /api/free-check-admin is NOT accidentally excluded.
+    "/api/((?!stripe/webhook(?:$|/)|free-check(?:$|/)).*)",
+  ],
 };

@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { validateCsrf, type CsrfResult } from "@/lib/api/csrf";
 
 // ---------------------------------------------------------------------------
@@ -463,11 +463,11 @@ describe("proxy CORS + CSRF interaction", () => {
 // ---------------------------------------------------------------------------
 
 describe("proxy matcher coverage", () => {
-  // The proxy matcher regex: /api/((?!stripe/webhook|free-check).*)
-  // This means stripe/webhook and free-check never reach the proxy.
-  // The CSRF exempt list is redundant but correct (belt-and-suspenders).
+  // Updated matcher regex with boundary-aware exclusions:
+  // /api/((?!stripe/webhook($|/)|free-check($|/)).*)
+  // Only excludes the exact paths and their sub-paths, not prefix matches.
 
-  const matcherRegex = /^\/api\/((?!stripe\/webhook|free-check).*)/;
+  const matcherRegex = /^\/api\/((?!stripe\/webhook(?:$|\/)|free-check(?:$|\/)).*)/;
 
   it("matches all protected API routes", () => {
     const protectedPaths = [
@@ -485,15 +485,24 @@ describe("proxy matcher coverage", () => {
     }
   });
 
-  it("excludes stripe webhook and free-check from proxy", () => {
+  it("excludes exact stripe webhook and free-check from proxy", () => {
     expect(matcherRegex.test("/api/stripe/webhook")).toBe(false);
     expect(matcherRegex.test("/api/free-check")).toBe(false);
   });
 
-  it("does not exclude routes that merely contain the exempt names", () => {
-    // Hypothetical routes containing "stripe" or "free" in other positions
+  it("excludes sub-paths of exempt routes", () => {
+    expect(matcherRegex.test("/api/stripe/webhook/something")).toBe(false);
+    expect(matcherRegex.test("/api/free-check/other")).toBe(false);
+  });
+
+  it("does NOT exclude routes that merely share a prefix with exempt routes", () => {
+    // These are NOT the exempt routes — they must go through the proxy
+    expect(matcherRegex.test("/api/free-check-admin")).toBe(true);
+    expect(matcherRegex.test("/api/stripe/webhook-admin")).toBe(true);
+  });
+
+  it("does not exclude routes that contain exempt names in other positions", () => {
     expect(matcherRegex.test("/api/billing/stripe-status")).toBe(true);
-    expect(matcherRegex.test("/api/free-check-admin")).toBe(false); // starts with free-check, so excluded
   });
 });
 
@@ -580,5 +589,92 @@ describe("apiFetch", () => {
     } finally {
       restoreMock();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Production origin configuration validation
+// ---------------------------------------------------------------------------
+
+describe("getAllowedOrigin (production configuration guard)", () => {
+  const originalEnv = { ...process.env };
+
+  afterEach(() => {
+    // Restore environment
+    process.env = { ...originalEnv };
+    vi.unstubAllEnvs();
+    // Clear module cache so each test gets a fresh import
+    vi.resetModules();
+  });
+
+  async function importGetAllowedOrigin() {
+    const mod = await import("@/lib/api/origin");
+    return mod.getAllowedOrigin;
+  }
+
+  it("returns NEXT_PUBLIC_SITE_URL when set (strips trailing slash)", async () => {
+    process.env.NEXT_PUBLIC_SITE_URL = "https://verse.example.com/";
+    const getAllowed = await importGetAllowedOrigin();
+    expect(getAllowed()).toBe("https://verse.example.com");
+  });
+
+  it("returns NEXT_PUBLIC_SITE_URL with port when set", async () => {
+    process.env.NEXT_PUBLIC_SITE_URL = "https://verse.example.com:8443";
+    const getAllowed = await importGetAllowedOrigin();
+    expect(getAllowed()).toBe("https://verse.example.com:8443");
+  });
+
+  it("falls back to VERCEL_PROJECT_PRODUCTION_URL with https", async () => {
+    delete process.env.NEXT_PUBLIC_SITE_URL;
+    process.env.VERCEL_PROJECT_PRODUCTION_URL = "verse.vercel.app";
+    const getAllowed = await importGetAllowedOrigin();
+    expect(getAllowed()).toBe("https://verse.vercel.app");
+  });
+
+  it("falls back to localhost:3000 in development", async () => {
+    delete process.env.NEXT_PUBLIC_SITE_URL;
+    delete process.env.VERCEL_PROJECT_PRODUCTION_URL;
+    vi.stubEnv("NODE_ENV", "development");
+    const getAllowed = await importGetAllowedOrigin();
+    expect(getAllowed()).toBe("http://localhost:3000");
+  });
+
+  it("throws in production when no origin is configured", async () => {
+    delete process.env.NEXT_PUBLIC_SITE_URL;
+    delete process.env.VERCEL_PROJECT_PRODUCTION_URL;
+    vi.stubEnv("NODE_ENV", "production");
+    const getAllowed = await importGetAllowedOrigin();
+    expect(() => getAllowed()).toThrow("Missing trusted origin configuration in production");
+  });
+
+  it("throws when NEXT_PUBLIC_SITE_URL is malformed", async () => {
+    process.env.NEXT_PUBLIC_SITE_URL = "not-a-url";
+    const getAllowed = await importGetAllowedOrigin();
+    expect(() => getAllowed()).toThrow("NEXT_PUBLIC_SITE_URL is not a valid origin");
+  });
+
+  it("throws when NEXT_PUBLIC_SITE_URL has unsupported protocol", async () => {
+    process.env.NEXT_PUBLIC_SITE_URL = "ftp://files.example.com";
+    const getAllowed = await importGetAllowedOrigin();
+    expect(() => getAllowed()).toThrow("NEXT_PUBLIC_SITE_URL is not a valid origin");
+  });
+
+  it("throws when NEXT_PUBLIC_SITE_URL has a path", async () => {
+    process.env.NEXT_PUBLIC_SITE_URL = "https://verse.example.com/app";
+    const getAllowed = await importGetAllowedOrigin();
+    expect(() => getAllowed()).toThrow("NEXT_PUBLIC_SITE_URL is not a valid origin");
+  });
+
+  it("throws when VERCEL_PROJECT_PRODUCTION_URL is malformed", async () => {
+    delete process.env.NEXT_PUBLIC_SITE_URL;
+    process.env.VERCEL_PROJECT_PRODUCTION_URL = "://bad";
+    const getAllowed = await importGetAllowedOrigin();
+    expect(() => getAllowed()).toThrow("VERCEL_PROJECT_PRODUCTION_URL is not a valid hostname");
+  });
+
+  it("accepts http for NEXT_PUBLIC_SITE_URL (local dev override)", async () => {
+    process.env.NEXT_PUBLIC_SITE_URL = "http://localhost:4000";
+    const getAllowed = await importGetAllowedOrigin();
+    expect(getAllowed()).toBe("http://localhost:4000");
   });
 });
