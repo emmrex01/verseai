@@ -44,6 +44,7 @@ export async function POST(request: Request, ctx: RouteContext<"/api/books/[book
     .from("manuscript_versions")
     .select("version_no")
     .eq("book_id", bookId)
+    .eq("owner_id", user.id)
     .order("version_no", { ascending: false })
     .limit(1)
     .maybeSingle();
@@ -98,7 +99,7 @@ export async function POST(request: Request, ctx: RouteContext<"/api/books/[book
     if (error) return NextResponse.json({ error: "Could not save manuscript text." }, { status: 500 });
   }
 
-  await admin.from("books").update({ current_version_id: version.id, updated_at: new Date().toISOString() }).eq("id", bookId);
+  await admin.from("books").update({ current_version_id: version.id, updated_at: new Date().toISOString() }).eq("id", bookId).eq("owner_id", user.id);
 
   const queued = await queueAnalysis(supabase, admin, user.id, bookId);
   return NextResponse.json({
