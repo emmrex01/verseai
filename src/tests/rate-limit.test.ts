@@ -358,6 +358,80 @@ describe("checkRateLimit — concurrency", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Free-check bucket enforcement regression
+// ---------------------------------------------------------------------------
+
+describe("checkRateLimit — free-check bucket enforcement", () => {
+  let store: MemoryRateLimitStore;
+
+  beforeEach(() => {
+    store = new MemoryRateLimitStore();
+    resetStore(store);
+  });
+
+  afterEach(() => {
+    resetStore();
+  });
+
+  it("resolves /api/free-check to the free-check bucket", () => {
+    const bucket = resolveBucket("/api/free-check");
+    expect(bucket).not.toBeNull();
+    expect(bucket!.name).toBe("free-check");
+    expect(bucket!.failPolicy).toBe("closed");
+  });
+
+  it("enforces the free-check bucket limit (2 per 24h)", async () => {
+    // The free-check bucket has a limit of 2 per 24 hours.
+    const r1 = await checkRateLimit("/api/free-check", "ip:hash123", "POST");
+    expect(r1.allowed).toBe(true);
+    expect(r1.count).toBe(1);
+    expect(r1.limit).toBe(2);
+
+    const r2 = await checkRateLimit("/api/free-check", "ip:hash123", "POST");
+    expect(r2.allowed).toBe(true);
+    expect(r2.count).toBe(2);
+
+    // Third request should be blocked.
+    const r3 = await checkRateLimit("/api/free-check", "ip:hash123", "POST");
+    expect(r3.allowed).toBe(false);
+    expect(r3.count).toBe(3);
+    expect(r3.retryAfterSeconds).toBeGreaterThan(0);
+  });
+
+  it("isolates free-check from other buckets", async () => {
+    // Exhaust free-check for one IP.
+    await checkRateLimit("/api/free-check", "ip:hash123", "POST");
+    await checkRateLimit("/api/free-check", "ip:hash123", "POST");
+    const blocked = await checkRateLimit("/api/free-check", "ip:hash123", "POST");
+    expect(blocked.allowed).toBe(false);
+
+    // Other buckets for the same identifier should be unaffected.
+    const ask = await checkRateLimit("/api/books/abc/ask", "ip:hash123", "POST");
+    expect(ask.allowed).toBe(true);
+  });
+
+  it("isolates different IPs in the free-check bucket", async () => {
+    // Exhaust for ip:hash1.
+    await checkRateLimit("/api/free-check", "ip:hash1", "POST");
+    await checkRateLimit("/api/free-check", "ip:hash1", "POST");
+    const blocked = await checkRateLimit("/api/free-check", "ip:hash1", "POST");
+    expect(blocked.allowed).toBe(false);
+
+    // ip:hash2 should still be allowed.
+    const r = await checkRateLimit("/api/free-check", "ip:hash2", "POST");
+    expect(r.allowed).toBe(true);
+  });
+
+  it("returns rate-limit headers info for free-check", async () => {
+    const result = await checkRateLimit("/api/free-check", "ip:hash123", "POST");
+    expect(result.bucket).not.toBeNull();
+    expect(result.bucket!.name).toBe("free-check");
+    expect(result.limit).toBe(2);
+    expect(result.resetAtSeconds).toBeGreaterThan(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Store resolution
 // ---------------------------------------------------------------------------
 
