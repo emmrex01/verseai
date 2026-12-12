@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { FileText, Printer } from "lucide-react";
+import { apiFetch } from "@/lib/api/client";
 import { Button, ButtonLink } from "@/components/ui";
 
 export function GenerateReportButton({ bookId, label = "Generate editorial report" }: { bookId: string; label?: string }) {
@@ -17,7 +18,7 @@ export function GenerateReportButton({ bookId, label = "Generate editorial repor
         onClick={async () => {
           setBusy(true);
           setError(null);
-          const res = await fetch(`/api/books/${bookId}/report`, { method: "POST" });
+          const res = await apiFetch(`/api/books/${bookId}/report`, { method: "POST" });
           const data = await res.json().catch(() => ({}));
           if (!res.ok || !data.ok) setError({ message: data.message ?? data.error ?? "Couldn't start the report.", upgrade: data.reason === "quota" });
           router.refresh();

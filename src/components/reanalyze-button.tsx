@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { RefreshCw } from "lucide-react";
+import { apiFetch } from "@/lib/api/client";
 import { Button } from "@/components/ui";
 
 export function ReanalyzeButton({ bookId, label = "Re-analyze" }: { bookId: string; label?: string }) {
@@ -13,7 +14,7 @@ export function ReanalyzeButton({ bookId, label = "Re-analyze" }: { bookId: stri
   async function run() {
     setBusy(true);
     setMessage(null);
-    const res = await fetch(`/api/books/${bookId}/analyze`, { method: "POST" });
+    const res = await apiFetch(`/api/books/${bookId}/analyze`, { method: "POST" });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.ok) setMessage(data.message ?? data.error ?? "Couldn't start the analysis.");
     router.refresh();

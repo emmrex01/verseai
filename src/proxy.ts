@@ -1,8 +1,9 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
+import { validateCsrf } from "@/lib/api/csrf";
 
 // ---------------------------------------------------------------------------
-// CORS / CSRF helpers (inline to avoid import issues in the proxy module)
+// CORS helpers (inline to avoid import issues in the proxy module)
 // ---------------------------------------------------------------------------
 
 function getAllowedOrigin(): string {
@@ -64,10 +65,21 @@ export async function proxy(request: NextRequest) {
 
   const { data } = await supabase.auth.getUser();
 
-  // Enforce CORS on API routes (not on page routes).
+  // Enforce CORS and CSRF on API routes (not on page routes).
   if (request.nextUrl.pathname.startsWith("/api/")) {
+    // CORS: reject cross-origin requests from disallowed origins.
     const rejection = applyCorsHeaders(request, response);
     if (rejection) return rejection;
+
+    // CSRF: reject state-changing requests without valid origin + custom header.
+    // This is a separate control from CORS — see src/lib/api/csrf.ts.
+    const csrf = validateCsrf(request);
+    if (!csrf.ok) {
+      return new NextResponse(JSON.stringify({ error: csrf.reason }), {
+        status: 403,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
   }
 
   if (!data.user && request.nextUrl.pathname.startsWith("/app")) {

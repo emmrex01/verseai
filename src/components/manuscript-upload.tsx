@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { Upload } from "lucide-react";
+import { apiFetch } from "@/lib/api/client";
 import { Button, ButtonLink, Card } from "@/components/ui";
 
 interface UploadResult {
@@ -27,7 +28,7 @@ export function ManuscriptUpload({ bookId, compact }: { bookId: string; compact?
     const body = new FormData();
     body.append("file", file);
     try {
-      const res = await fetch(`/api/books/${bookId}/manuscript`, { method: "POST", body });
+      const res = await apiFetch(`/api/books/${bookId}/manuscript`, { method: "POST", body });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error ?? "Upload failed.");
       const result = data as UploadResult;

@@ -4,6 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { Send } from "lucide-react";
 import { passageHref } from "@/lib/links";
+import { apiFetch } from "@/lib/api/client";
 import { Button, ButtonLink, Card } from "@/components/ui";
 
 export interface QA {
@@ -34,7 +35,7 @@ export function AskPanel({ bookId, history, remaining }: { bookId: string; histo
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch(`/api/books/${bookId}/ask`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ question: q }) });
+      const res = await apiFetch(`/api/books/${bookId}/ask`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ question: q }) });
       const data = await res.json();
       if (!res.ok) {
         setError({ message: data.error ?? "Something went wrong.", upgrade: data.upgrade });

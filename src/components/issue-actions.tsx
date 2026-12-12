@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import { apiFetch } from "@/lib/api/client";
 import { Button } from "@/components/ui";
 
 export function IssueActions({ issueId, status }: { issueId: string; status: "open" | "resolved" | "dismissed" }) {
@@ -9,7 +10,7 @@ export function IssueActions({ issueId, status }: { issueId: string; status: "op
   const [busy, setBusy] = useState(false);
   async function set(next: "open" | "resolved" | "dismissed") {
     setBusy(true);
-    await fetch(`/api/issues/${issueId}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ status: next }) });
+    await apiFetch(`/api/issues/${issueId}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ status: next }) });
     router.refresh();
     setBusy(false);
   }
