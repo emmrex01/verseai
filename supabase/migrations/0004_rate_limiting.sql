@@ -110,5 +110,20 @@ $$;
 ALTER TABLE rate_limit_hits ENABLE ROW LEVEL SECURITY;
 
 -- No RLS policies are created, which means anon and authenticated roles
--- have no access. Only the service_role (which bypasses RLS) can use
--- the rate_limit_hit() function.
+-- have no access to the table. Only the service_role (which bypasses RLS)
+-- can read or write rows.
+
+-- -------------------------------------------------------------------------
+-- Function permissions: restrict execution to the service role only.
+--
+-- Both functions default to SECURITY INVOKER (the caller's permissions),
+-- so they cannot escalate privileges. We additionally revoke EXECUTE from
+-- PUBLIC so that ordinary authenticated users cannot call them at all —
+-- even though RLS would block the underlying table operations, explicit
+-- permission denial is defence in depth.
+-- -------------------------------------------------------------------------
+REVOKE EXECUTE ON FUNCTION rate_limit_hit(text, bigint) FROM PUBLIC;
+GRANT  EXECUTE ON FUNCTION rate_limit_hit(text, bigint) TO service_role;
+
+REVOKE EXECUTE ON FUNCTION rate_limit_cleanup(int) FROM PUBLIC;
+GRANT  EXECUTE ON FUNCTION rate_limit_cleanup(int) TO service_role;

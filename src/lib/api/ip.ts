@@ -226,14 +226,53 @@ export function getClientIp(headers: RequestHeaders): string {
   return ip;
 }
 
+// ---------------------------------------------------------------------------
+// Hashing for rate-limit keys
+// ---------------------------------------------------------------------------
+
+/**
+ * Get the hash salt, with environment-appropriate safety.
+ *
+ * - Development/test: falls back to `"verse-dev-salt"` if `IP_HASH_SALT` is not set.
+ * - Production: requires `IP_HASH_SALT` to be explicitly configured. Throws if
+ *   missing, so production cannot silently use the weak development fallback.
+ */
+function getHashSalt(): string {
+  const salt = process.env.IP_HASH_SALT;
+  if (salt) return salt;
+
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "[ip] Missing IP_HASH_SALT in production. " +
+        "Set a strong, random secret to prevent rainbow-table lookups against stored hashes. " +
+        "The development fallback is not allowed in production.",
+    );
+  }
+
+  return "verse-dev-salt";
+}
+
 /**
  * Hash an IP address for use as a rate-limit key.
  *
  * We hash IPs before storing them so the rate-limit store (especially the
  * database-backed production store) does not contain raw user IP addresses.
  * Uses a configurable salt to prevent rainbow-table lookups.
+ *
+ * In production, `IP_HASH_SALT` must be set — the development fallback is
+ * rejected. See `getHashSalt()`.
  */
 export function hashIp(ip: string): string {
-  const salt = process.env.IP_HASH_SALT ?? "verse-dev-salt";
-  return createHash("sha256").update(salt + ip).digest("hex");
+  return createHash("sha256").update(getHashSalt() + ip).digest("hex");
+}
+
+/**
+ * Hash a user ID for use as a rate-limit key.
+ *
+ * While Supabase UUIDs are not directly PII, hashing them in rate-limit keys
+ * prevents correlation if the rate-limit store is compromised. Uses the same
+ * salt as IP hashing for consistency.
+ */
+export function hashUserId(userId: string): string {
+  return createHash("sha256").update(getHashSalt() + userId).digest("hex");
 }

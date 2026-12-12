@@ -1,7 +1,7 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { validateCsrf } from "@/lib/api/csrf";
-import { getClientIp, hashIp } from "@/lib/api/ip";
+import { getClientIp, hashIp, hashUserId } from "@/lib/api/ip";
 import { getAllowedOrigin } from "@/lib/api/origin";
 import { checkRateLimit } from "@/lib/api/rate-limit";
 
@@ -82,7 +82,7 @@ export async function proxy(request: NextRequest) {
     // per IP (unauthenticated). This is separate from job concurrency and
     // AI cost controls, which live in the route handlers.
     const identifier = data.user
-      ? `user:${data.user.id}`
+      ? `user:${hashUserId(data.user.id)}`
       : `ip:${hashIp(getClientIp(request.headers))}`;
 
     const rateResult = await checkRateLimit(

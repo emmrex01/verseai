@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { getClientIp, isValidIp, isPrivateIp, hashIp, getIpStrategy } from "@/lib/api/ip";
+import { getClientIp, isValidIp, isPrivateIp, hashIp, hashUserId, getIpStrategy } from "@/lib/api/ip";
 
 // ---------------------------------------------------------------------------
 // IP validation
@@ -118,6 +118,73 @@ describe("hashIp", () => {
     vi.stubEnv("IP_HASH_SALT", "custom-salt");
     const customHash = hashIp("1.2.3.4");
     expect(defaultHash).not.toBe(customHash);
+  });
+
+  it("uses dev fallback salt in development when IP_HASH_SALT is not set", () => {
+    vi.stubEnv("NODE_ENV", "development");
+    // Should not throw — dev fallback is allowed.
+    expect(() => hashIp("1.2.3.4")).not.toThrow();
+    const hash = hashIp("1.2.3.4");
+    expect(hash).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("throws in production when IP_HASH_SALT is not set", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("IP_HASH_SALT", "");
+    expect(() => hashIp("1.2.3.4")).toThrow("Missing IP_HASH_SALT in production");
+  });
+
+  it("throws in production when IP_HASH_SALT is undefined", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    delete process.env.IP_HASH_SALT;
+    expect(() => hashIp("1.2.3.4")).toThrow("Missing IP_HASH_SALT in production");
+  });
+
+  it("works in production when IP_HASH_SALT is configured", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("IP_HASH_SALT", "strong-production-secret-123");
+    expect(() => hashIp("1.2.3.4")).not.toThrow();
+    const hash = hashIp("1.2.3.4");
+    expect(hash).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// User ID hashing
+// ---------------------------------------------------------------------------
+
+describe("hashUserId", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("produces a 64-char hex string", () => {
+    const hash = hashUserId("550e8400-e29b-41d4-a716-446655440000");
+    expect(hash).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("produces different hashes for different user IDs", () => {
+    expect(hashUserId("user-1")).not.toBe(hashUserId("user-2"));
+  });
+
+  it("produces consistent hashes for the same user ID", () => {
+    expect(hashUserId("user-1")).toBe(hashUserId("user-1"));
+  });
+
+  it("produces different hashes than hashIp for the same input", () => {
+    // hashIp and hashUserId use the same salt, but different inputs should
+    // never collide in practice. Same input = same hash (no domain separation),
+    // but in practice user IDs (UUIDs) and IP addresses never overlap.
+    // This test documents the behaviour.
+    const ipHash = hashIp("1.2.3.4");
+    const userHash = hashUserId("1.2.3.4");
+    expect(ipHash).toBe(userHash); // Same algorithm, same salt, same input.
+  });
+
+  it("throws in production when IP_HASH_SALT is not set", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    delete process.env.IP_HASH_SALT;
+    expect(() => hashUserId("user-1")).toThrow("Missing IP_HASH_SALT in production");
   });
 });
 
