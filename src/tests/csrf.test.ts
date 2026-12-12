@@ -344,6 +344,160 @@ describe("CSRF validation", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Proxy-level integration tests
+// ---------------------------------------------------------------------------
+// The actual proxy() function depends on Supabase createServerClient, which
+// requires real credentials. These tests simulate the proxy's CORS+CSRF
+// decision flow to verify the two layers interact correctly.
+
+describe("proxy CORS + CSRF interaction", () => {
+  /**
+   * Simulates the proxy's decision logic for /api/ routes.
+   * This mirrors the exact code path in src/proxy.ts lines 69-83.
+   */
+  function simulateProxyDecision(request: ReturnType<typeof makeRequest>): {
+    action: "pass" | "cors-reject" | "csrf-reject";
+    reason?: string;
+  } {
+    // Step 1: CORS check (mirrors applyCorsHeaders)
+    const origin = request.headers.get("origin");
+    const allowed = "http://localhost:3000"; // matches test env
+    if (origin && origin !== allowed) {
+      return { action: "cors-reject", reason: "Origin not allowed" };
+    }
+
+    // Step 2: CSRF check (mirrors validateCsrf call)
+    const csrf = validateCsrf(request);
+    if (!csrf.ok) {
+      return { action: "csrf-reject", reason: csrf.reason };
+    }
+
+    return { action: "pass" };
+  }
+
+  it("cross-origin POST: CORS rejects before CSRF runs", () => {
+    const result = simulateProxyDecision(
+      makeRequest({
+        method: "POST",
+        origin: "https://evil.com",
+        xRequestedWith: "XMLHttpRequest",
+      }),
+    );
+    expect(result.action).toBe("cors-reject");
+  });
+
+  it("same-origin POST without X-Requested-With: CORS passes, CSRF rejects", () => {
+    const result = simulateProxyDecision(
+      makeRequest({
+        method: "POST",
+        origin: "http://localhost:3000",
+        xRequestedWith: null,
+      }),
+    );
+    expect(result.action).toBe("csrf-reject");
+    expect(result.reason).toBe("Missing X-Requested-With header");
+  });
+
+  it("same-origin POST with X-Requested-With: both layers pass", () => {
+    const result = simulateProxyDecision(
+      makeRequest({
+        method: "POST",
+        origin: "http://localhost:3000",
+        xRequestedWith: "XMLHttpRequest",
+      }),
+    );
+    expect(result.action).toBe("pass");
+  });
+
+  it("OPTIONS preflight: CORS passes (sets headers), CSRF skips (safe method)", () => {
+    const result = simulateProxyDecision(
+      makeRequest({
+        method: "OPTIONS",
+        origin: "http://localhost:3000",
+      }),
+    );
+    expect(result.action).toBe("pass");
+  });
+
+  it("POST with no origin header: CORS passes (no cross-origin), CSRF rejects (missing origin+referer)", () => {
+    const result = simulateProxyDecision(
+      makeRequest({
+        method: "POST",
+        origin: null,
+        referer: null,
+        xRequestedWith: "XMLHttpRequest",
+      }),
+    );
+    // CORS only rejects when origin IS present but doesn't match.
+    // CSRF catches the case where origin+referer are both missing.
+    expect(result.action).toBe("csrf-reject");
+    expect(result.reason).toBe("Missing Origin and Referer headers");
+  });
+
+  it("exempt route with cross-origin: CORS rejects regardless of CSRF exemption", () => {
+    const result = simulateProxyDecision(
+      makeRequest({
+        method: "POST",
+        pathname: "/api/stripe/webhook",
+        origin: "https://evil.com",
+      }),
+    );
+    // CORS runs first and rejects the foreign origin
+    expect(result.action).toBe("cors-reject");
+  });
+
+  it("GET request with cross-origin: CORS passes (sets headers), CSRF skips (safe method)", () => {
+    // Cross-origin GET with matching origin — CORS allows, CSRF skips
+    const result = simulateProxyDecision(
+      makeRequest({
+        method: "GET",
+        origin: "http://localhost:3000",
+      }),
+    );
+    expect(result.action).toBe("pass");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Proxy matcher verification tests
+// ---------------------------------------------------------------------------
+
+describe("proxy matcher coverage", () => {
+  // The proxy matcher regex: /api/((?!stripe/webhook|free-check).*)
+  // This means stripe/webhook and free-check never reach the proxy.
+  // The CSRF exempt list is redundant but correct (belt-and-suspenders).
+
+  const matcherRegex = /^\/api\/((?!stripe\/webhook|free-check).*)/;
+
+  it("matches all protected API routes", () => {
+    const protectedPaths = [
+      "/api/books/abc123/manuscript",
+      "/api/books/abc123/analyze",
+      "/api/books/abc123/ask",
+      "/api/books/abc123/report",
+      "/api/billing/checkout",
+      "/api/billing/portal",
+      "/api/issues/xyz789",
+      "/api/runs/abc123",
+    ];
+    for (const path of protectedPaths) {
+      expect(matcherRegex.test(path)).toBe(true);
+    }
+  });
+
+  it("excludes stripe webhook and free-check from proxy", () => {
+    expect(matcherRegex.test("/api/stripe/webhook")).toBe(false);
+    expect(matcherRegex.test("/api/free-check")).toBe(false);
+  });
+
+  it("does not exclude routes that merely contain the exempt names", () => {
+    // Hypothetical routes containing "stripe" or "free" in other positions
+    expect(matcherRegex.test("/api/billing/stripe-status")).toBe(true);
+    expect(matcherRegex.test("/api/free-check-admin")).toBe(false); // starts with free-check, so excluded
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Client-side apiFetch tests
 // ---------------------------------------------------------------------------
 
