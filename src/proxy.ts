@@ -4,6 +4,7 @@ import { validateCsrf } from "@/lib/api/csrf";
 import { getClientIp, hashIp, hashUserId } from "@/lib/api/ip";
 import { getAllowedOrigin } from "@/lib/api/origin";
 import { checkRateLimit } from "@/lib/api/rate-limit";
+import { buildCspHeader, generateNonce } from "@/lib/api/security-headers";
 
 // ---------------------------------------------------------------------------
 // CORS helpers
@@ -40,20 +41,30 @@ function applyCorsHeaders(request: NextRequest, response: NextResponse): NextRes
 // Proxy
 // ---------------------------------------------------------------------------
 
-/** Refresh the Supabase session cookie, enforce CORS on API routes, and keep
- *  signed-out visitors out of /app. */
+/** Refresh the Supabase session cookie, enforce CORS/CSRF/rate-limiting on
+ *  API routes, apply CSP nonces on page routes, and keep signed-out visitors
+ *  out of /app. */
 export async function proxy(request: NextRequest) {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
   if (!url || !key) return NextResponse.next();
 
-  let response = NextResponse.next({ request });
+  // Generate a per-request CSP nonce. Next.js reads it from the x-nonce
+  // request header and automatically applies it to framework scripts and
+  // styles during server-side rendering.
+  const nonce = generateNonce();
+  const requestHeaders = new Headers(request.headers);
+  requestHeaders.set("x-nonce", nonce);
+
+  let response = NextResponse.next({ request: { headers: requestHeaders } });
   const supabase = createServerClient(url, key, {
     cookies: {
       getAll: () => request.cookies.getAll(),
       setAll: (toSet, headers) => {
         toSet.forEach(({ name, value }) => request.cookies.set(name, value));
-        response = NextResponse.next({ request });
+        // Preserve the x-nonce request header when Supabase refreshes the
+        // session and creates a new response.
+        response = NextResponse.next({ request: { headers: requestHeaders } });
         toSet.forEach(({ name, value, options }) => response.cookies.set(name, value, options));
         Object.entries(headers ?? {}).forEach(([k, v]) => response.headers.set(k, v));
       },
@@ -122,6 +133,16 @@ export async function proxy(request: NextRequest) {
     login.searchParams.set("next", request.nextUrl.pathname);
     return NextResponse.redirect(login);
   }
+
+  // Apply nonce-based CSP to page responses. API routes get the static CSP
+  // from next.config.ts instead (they return JSON, not HTML, so nonces are
+  // irrelevant). The nonce-based CSP is strictly stronger than the static
+  // fallback — see src/lib/api/security-headers.ts.
+  if (!request.nextUrl.pathname.startsWith("/api/")) {
+    const csp = buildCspHeader(nonce);
+    response.headers.set(csp.headerName, csp.headerValue);
+  }
+
   return response;
 }
 
@@ -134,5 +155,16 @@ export const config = {
     // The negative lookahead requires end-of-string or "/" after the exempt name
     // so that e.g. /api/free-check-admin is NOT accidentally excluded.
     "/api/((?!stripe/webhook(?:$|/)|free-check(?:$|/)).*)",
+    // Marketing and tool pages — included so the proxy can inject CSP nonces
+    // and Next.js can automatically apply them to framework scripts.
+    // Static assets (_next/static, _next/image, favicon.ico) are excluded
+    // because they don't need CSP nonces.
+    {
+      source: "/((?!api|_next/static|_next/image|favicon\\.ico).*)",
+      missing: [
+        { type: "header", key: "next-router-prefetch" },
+        { type: "header", key: "purpose", value: "prefetch" },
+      ],
+    },
   ],
 };
