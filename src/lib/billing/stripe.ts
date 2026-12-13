@@ -43,14 +43,18 @@ export function isHandledEvent(type: string): type is HandledWebhookEvent {
 // ---------------------------------------------------------------------------
 // Past-due grace period.
 //
-// When a subscription enters "past_due", Stripe keeps retrying payment for
-// a configurable period. We grant continued access for a limited time so
-// the author can fix their payment method, but NOT indefinitely.
+// When a subscription enters "past_due", we grant continued access for a
+// limited time so the author can fix their payment method, but NOT indefinitely.
 //
-// This value is the maximum number of hours after the billing period ended
-// (current_period_end) that a past_due subscription retains paid access.
-// After this window, access reverts to free even if Stripe hasn't canceled
-// the subscription yet. The UI should warn the author during the grace period.
+// The grace period is anchored to `past_due_since` — the timestamp of the
+// first transition into past_due status, stored on the subscription row.
+// This is NOT the same as `current_period_end`: a payment can fail before
+// the billing period ends, so using `current_period_end` would give a longer
+// effective grace than intended.
+//
+// Repeated `customer.subscription.updated` events with past_due status do
+// NOT reset past_due_since — only the first transition sets it. Recovery
+// to active/trialing clears it.
 //
 // Default: 168 hours (7 days). Configure via PAST_DUE_GRACE_HOURS env var.
 // ---------------------------------------------------------------------------
@@ -66,24 +70,30 @@ export const PAST_DUE_GRACE_HOURS = (() => {
 /**
  * Check whether a past_due subscription is still within its grace period.
  *
- * @param currentPeriodEndUnix - Unix timestamp of the billing period end
- *   (from subscription item's current_period_end).
+ * @param pastDueSinceIso - ISO 8601 timestamp of when the subscription first
+ *   entered past_due status (from the `past_due_since` column).
  * @param nowMs - Current time in milliseconds (default: Date.now()).
  *   Exposed for testing.
  * @returns true if the grace period has NOT expired (access should continue).
  */
 export function isPastDueWithinGrace(
-  currentPeriodEndUnix: number | null | undefined,
+  pastDueSinceIso: string | null | undefined,
   nowMs: number = Date.now(),
 ): boolean {
-  // If we don't have a billing period end, we cannot verify the grace
-  // window — deny access to be safe.
-  if (currentPeriodEndUnix == null || !Number.isFinite(currentPeriodEndUnix)) {
+  // If we don't have a past_due_since timestamp, this is likely the first
+  // transition (the webhook handler will set it). We grant access on this
+  // first event since the grace period effectively starts now.
+  if (!pastDueSinceIso) {
+    return true;
+  }
+
+  const pastDueSinceMs = new Date(pastDueSinceIso).getTime();
+  if (!Number.isFinite(pastDueSinceMs)) {
+    // Invalid timestamp — deny access to be safe.
     return false;
   }
 
-  const periodEndMs = currentPeriodEndUnix * 1000;
-  const graceDeadlineMs = periodEndMs + PAST_DUE_GRACE_HOURS * 3600_000;
+  const graceDeadlineMs = pastDueSinceMs + PAST_DUE_GRACE_HOURS * 3600_000;
   return nowMs < graceDeadlineMs;
 }
 

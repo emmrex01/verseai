@@ -72,14 +72,18 @@ async function readBodyWithLimit(
 
 /**
  * Atomically claim an event for processing.
- * Returns true if this delivery should process the event.
- * Uses the database to prevent concurrent duplicate processing.
+ * Returns the lease token (UUID string) if claimed, or null if the event
+ * is already being processed or was already processed.
+ *
+ * The lease token acts as a fencing token: only the holder of the current
+ * token can complete the event. This prevents an expired request from
+ * overwriting a newer request's result after lease reclamation.
  */
 async function claimEvent(
   admin: ReturnType<typeof createAdminClient>,
   eventId: string,
   eventType: string,
-): Promise<boolean> {
+): Promise<string | null> {
   const { data, error } = await admin.rpc("webhook_claim_event", {
     p_event_id: eventId,
     p_event_type: eventType,
@@ -88,20 +92,26 @@ async function claimEvent(
     console.error("[webhook] claim_event RPC failed", error);
     throw error;
   }
-  return data === true;
+  // Returns a UUID string if claimed, null if not
+  return typeof data === "string" ? data : null;
 }
 
 /**
- * Mark an event as processed or failed.
+ * Mark an event as processed or failed, fenced by lease token.
+ * If the token doesn't match (because another request reclaimed the event
+ * after our lease expired), the completion silently does nothing — this is
+ * the correct behavior because the reclaimer is now responsible.
  */
 async function completeEvent(
   admin: ReturnType<typeof createAdminClient>,
   eventId: string,
   status: "processed" | "failed",
+  leaseToken: string,
 ): Promise<void> {
   const { error } = await admin.rpc("webhook_complete_event", {
     p_event_id: eventId,
     p_status: status,
+    p_lease_token: leaseToken,
   });
   if (error) {
     console.error("[webhook] complete_event RPC failed", error);
@@ -170,9 +180,9 @@ export async function POST(request: Request) {
 
   // ---- Atomic idempotency ----
   const admin = createAdminClient();
-  let claimed: boolean;
+  let leaseToken: string | null;
   try {
-    claimed = await claimEvent(admin, event.id, event.type);
+    leaseToken = await claimEvent(admin, event.id, event.type);
   } catch {
     // Database unreachable — fail closed. Stripe will retry.
     return NextResponse.json(
@@ -181,7 +191,7 @@ export async function POST(request: Request) {
     );
   }
 
-  if (!claimed) {
+  if (!leaseToken) {
     // Already processed or being processed by another delivery.
     return NextResponse.json({ received: true });
   }
@@ -198,12 +208,32 @@ export async function POST(request: Request) {
       ? entitlementForStatus("canceled")
       : entitlementForStatus(sub.status);
 
-    // For past_due subscriptions, enforce the configurable grace period.
-    // If the grace window has expired, revoke paid access but preserve
-    // the actual Stripe status so the UI can still show "past_due".
+    const userId = sub.metadata?.user_id;
+
+    // ---- Past-due grace period management ----
+    // past_due_since is set only on the FIRST transition into past_due.
+    // Repeated events while already past_due preserve the existing timestamp.
+    // Recovery to any other status clears it.
+    let pastDueSince: string | null = null;
+
     if (sub.status === "past_due" && event.type !== "customer.subscription.deleted") {
-      const periodEnd = item?.current_period_end ?? null;
-      if (!isPastDueWithinGrace(periodEnd)) {
+      // Read existing subscription to check if already past_due
+      const existingQuery = userId
+        ? admin.from("subscriptions").select("past_due_since, status").eq("owner_id", userId).maybeSingle()
+        : admin.from("subscriptions").select("past_due_since, status").eq("stripe_customer_id", customerId).maybeSingle();
+
+      const { data: existing } = await existingQuery;
+
+      if (existing?.status === "past_due" && existing.past_due_since) {
+        // Already past_due — preserve the existing timestamp (do not reset)
+        pastDueSince = existing.past_due_since;
+      } else {
+        // First transition into past_due — set the anchor now
+        pastDueSince = new Date().toISOString();
+      }
+
+      // Check whether the grace period has expired
+      if (!isPastDueWithinGrace(pastDueSince)) {
         entitlement = {
           ...entitlement,
           plan: "free",
@@ -211,6 +241,7 @@ export async function POST(request: Request) {
         };
       }
     }
+    // For non-past_due statuses, past_due_since is null (cleared on recovery)
 
     // Determine the plan: use price-based lookup for statuses that keep access,
     // fall through to "free" for statuses that revoke it.
@@ -226,10 +257,10 @@ export async function POST(request: Request) {
         ? new Date(item.current_period_end * 1000).toISOString()
         : null,
       cancel_at_period_end: sub.cancel_at_period_end,
+      past_due_since: pastDueSince,
       updated_at: new Date().toISOString(),
     };
 
-    const userId = sub.metadata?.user_id;
     const query = userId
       ? admin.from("subscriptions").upsert({ owner_id: userId, ...row })
       : admin.from("subscriptions").update(row).eq("stripe_customer_id", customerId);
@@ -237,16 +268,16 @@ export async function POST(request: Request) {
     const { error } = await query;
     if (error) {
       console.error("[webhook] subscription sync failed", error);
-      await completeEvent(admin, event.id, "failed");
+      await completeEvent(admin, event.id, "failed", leaseToken);
       return NextResponse.json({ error: "sync failed" }, { status: 500 });
     }
 
     // ---- Mark event processed ----
-    await completeEvent(admin, event.id, "processed");
+    await completeEvent(admin, event.id, "processed", leaseToken);
     return NextResponse.json({ received: true });
   } catch (err) {
     console.error("[webhook] unexpected error", err);
-    await completeEvent(admin, event.id, "failed");
+    await completeEvent(admin, event.id, "failed", leaseToken);
     return NextResponse.json({ error: "internal error" }, { status: 500 });
   }
 }

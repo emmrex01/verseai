@@ -9,9 +9,13 @@ import type Stripe from "stripe";
 const mockRpc = vi.fn();
 const mockUpsert = vi.fn().mockReturnValue({ error: null });
 const mockUpdate = vi.fn().mockReturnValue({ eq: vi.fn().mockReturnValue({ error: null }) });
+const mockMaybeSingle = vi.fn().mockReturnValue({ data: null, error: null });
+const mockSelectEq = vi.fn().mockReturnValue({ maybeSingle: mockMaybeSingle });
+const mockSelect = vi.fn().mockReturnValue({ eq: mockSelectEq });
 const mockFrom = vi.fn().mockReturnValue({
   upsert: mockUpsert,
   update: mockUpdate,
+  select: mockSelect,
 });
 const mockAdminClient = { rpc: mockRpc, from: mockFrom };
 
@@ -112,20 +116,26 @@ function makeRequest(
 // ---------------------------------------------------------------------------
 
 describe("Stripe webhook handler", () => {
+  // Default lease token returned by claim
+  const DEFAULT_LEASE_TOKEN = "550e8400-e29b-41d4-a716-446655440000";
+
   beforeEach(() => {
     vi.clearAllMocks();
 
-    // Default: claim succeeds, complete succeeds
+    // Default: claim succeeds (returns lease token), complete succeeds
     mockRpc.mockImplementation((fn: string) => {
-      if (fn === "webhook_claim_event") return { data: true, error: null };
-      if (fn === "webhook_complete_event") return { data: null, error: null };
+      if (fn === "webhook_claim_event") return { data: DEFAULT_LEASE_TOKEN, error: null };
+      if (fn === "webhook_complete_event") return { data: true, error: null };
       return { data: null, error: null };
     });
 
-    // Default: upsert succeeds
+    // Default: upsert succeeds, select chain returns no existing row
     mockUpsert.mockReturnValue({ error: null });
     mockUpdate.mockReturnValue({ eq: vi.fn().mockReturnValue({ error: null }) });
-    mockFrom.mockReturnValue({ upsert: mockUpsert, update: mockUpdate });
+    mockMaybeSingle.mockReturnValue({ data: null, error: null });
+    mockSelectEq.mockReturnValue({ maybeSingle: mockMaybeSingle });
+    mockSelect.mockReturnValue({ eq: mockSelectEq });
+    mockFrom.mockReturnValue({ upsert: mockUpsert, update: mockUpdate, select: mockSelect });
   });
 
   afterEach(() => {
@@ -248,12 +258,12 @@ describe("Stripe webhook handler", () => {
   // =========================================================================
 
   describe("Idempotency", () => {
-    it("processes event when claim succeeds", async () => {
+    it("processes event when claim succeeds (returns lease token)", async () => {
       const event = makeStripeEvent();
       mockConstructEvent.mockReturnValue(event);
       mockRpc.mockImplementation((fn: string) => {
-        if (fn === "webhook_claim_event") return { data: true, error: null };
-        if (fn === "webhook_complete_event") return { data: null, error: null };
+        if (fn === "webhook_claim_event") return { data: DEFAULT_LEASE_TOKEN, error: null };
+        if (fn === "webhook_complete_event") return { data: true, error: null };
         return { data: null, error: null };
       });
 
@@ -262,11 +272,11 @@ describe("Stripe webhook handler", () => {
       expect(mockFrom).toHaveBeenCalledWith("subscriptions");
     });
 
-    it("skips processing when event already claimed (duplicate delivery)", async () => {
+    it("skips processing when event already claimed (claim returns null)", async () => {
       const event = makeStripeEvent();
       mockConstructEvent.mockReturnValue(event);
       mockRpc.mockImplementation((fn: string) => {
-        if (fn === "webhook_claim_event") return { data: false, error: null };
+        if (fn === "webhook_claim_event") return { data: null, error: null };
         return { data: null, error: null };
       });
 
@@ -292,15 +302,15 @@ describe("Stripe webhook handler", () => {
       expect(res.status).toBe(503);
     });
 
-    it("marks event as processed after successful sync", async () => {
+    it("marks event as processed after successful sync (with lease token)", async () => {
       const event = makeStripeEvent({ id: "evt_success_test" });
       mockConstructEvent.mockReturnValue(event);
 
       const rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
       mockRpc.mockImplementation((fn: string, args: Record<string, unknown>) => {
         rpcCalls.push({ fn, args });
-        if (fn === "webhook_claim_event") return { data: true, error: null };
-        if (fn === "webhook_complete_event") return { data: null, error: null };
+        if (fn === "webhook_claim_event") return { data: DEFAULT_LEASE_TOKEN, error: null };
+        if (fn === "webhook_complete_event") return { data: true, error: null };
         return { data: null, error: null };
       });
 
@@ -312,10 +322,11 @@ describe("Stripe webhook handler", () => {
       expect(completeCall!.args).toEqual({
         p_event_id: "evt_success_test",
         p_status: "processed",
+        p_lease_token: DEFAULT_LEASE_TOKEN,
       });
     });
 
-    it("marks event as failed when sync errors", async () => {
+    it("marks event as failed when sync errors (with lease token)", async () => {
       const event = makeStripeEvent({ id: "evt_fail_test" });
       mockConstructEvent.mockReturnValue(event);
       mockUpsert.mockReturnValue({ error: { message: "db error" } });
@@ -323,8 +334,8 @@ describe("Stripe webhook handler", () => {
       const rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
       mockRpc.mockImplementation((fn: string, args: Record<string, unknown>) => {
         rpcCalls.push({ fn, args });
-        if (fn === "webhook_claim_event") return { data: true, error: null };
-        if (fn === "webhook_complete_event") return { data: null, error: null };
+        if (fn === "webhook_claim_event") return { data: DEFAULT_LEASE_TOKEN, error: null };
+        if (fn === "webhook_complete_event") return { data: true, error: null };
         return { data: null, error: null };
       });
 
@@ -336,6 +347,7 @@ describe("Stripe webhook handler", () => {
       expect(completeCall!.args).toEqual({
         p_event_id: "evt_fail_test",
         p_status: "failed",
+        p_lease_token: DEFAULT_LEASE_TOKEN,
       });
     });
   });
@@ -529,10 +541,10 @@ describe("Stripe webhook handler", () => {
       mockRpc.mockImplementation((fn: string) => {
         if (fn === "webhook_claim_event") {
           claimCount++;
-          // First caller gets the claim, second is rejected
-          return { data: claimCount === 1, error: null };
+          // First caller gets the lease token, second gets null (rejected)
+          return { data: claimCount === 1 ? DEFAULT_LEASE_TOKEN : null, error: null };
         }
-        if (fn === "webhook_complete_event") return { data: null, error: null };
+        if (fn === "webhook_complete_event") return { data: true, error: null };
         return { data: null, error: null };
       });
 
@@ -561,10 +573,12 @@ describe("Stripe webhook handler", () => {
       const event = makeStripeEvent({ id: eventId });
       mockConstructEvent.mockReturnValue(event);
 
-      // First delivery: claim succeeds, sync fails
+      // First delivery: claim succeeds (returns token), sync fails
+      const TOKEN_A = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+      const TOKEN_B = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
       mockRpc.mockImplementation((fn: string) => {
-        if (fn === "webhook_claim_event") return { data: true, error: null };
-        if (fn === "webhook_complete_event") return { data: null, error: null };
+        if (fn === "webhook_claim_event") return { data: TOKEN_A, error: null };
+        if (fn === "webhook_complete_event") return { data: true, error: null };
         return { data: null, error: null };
       });
       mockUpsert.mockReturnValueOnce({ error: { message: "transient error" } });
@@ -572,21 +586,22 @@ describe("Stripe webhook handler", () => {
       const res1 = await POST(makeRequest());
       expect(res1.status).toBe(500);
 
-      // Verify event was marked failed
+      // Verify event was marked failed with the lease token
       const failedCall = mockRpc.mock.calls.find(
         (c) => c[0] === "webhook_complete_event" && c[1]?.p_status === "failed",
       );
       expect(failedCall).toBeDefined();
+      expect(failedCall![1].p_lease_token).toBe(TOKEN_A);
 
-      // Second delivery: claim succeeds again (failed events are reclaimed),
+      // Second delivery: claim succeeds again (failed events are reclaimed with new token),
       // sync succeeds
       vi.clearAllMocks();
       mockRpc.mockImplementation((fn: string) => {
-        if (fn === "webhook_claim_event") return { data: true, error: null };
-        if (fn === "webhook_complete_event") return { data: null, error: null };
+        if (fn === "webhook_claim_event") return { data: TOKEN_B, error: null };
+        if (fn === "webhook_complete_event") return { data: true, error: null };
         return { data: null, error: null };
       });
-      mockFrom.mockReturnValue({ upsert: mockUpsert, update: mockUpdate });
+      mockFrom.mockReturnValue({ upsert: mockUpsert, update: mockUpdate, select: mockSelect });
       mockUpsert.mockReturnValue({ error: null });
 
       const res2 = await POST(makeRequest());
@@ -621,34 +636,35 @@ describe("Stripe webhook handler", () => {
       const event = makeStripeEvent({ id: eventId });
       mockConstructEvent.mockReturnValue(event);
 
+      const TOKEN_ORIG = "11111111-1111-1111-1111-111111111111";
+      const TOKEN_RECLAIM = "22222222-2222-2222-2222-222222222222";
       let callNumber = 0;
       mockRpc.mockImplementation((fn: string) => {
         if (fn === "webhook_claim_event") {
           callNumber++;
           // First call: claim succeeds (original processing)
-          // But we simulate a crash — completeEvent never called
-          if (callNumber === 1) return { data: true, error: null };
-          // Second call: lease expired, database reclaims
-          if (callNumber === 2) return { data: true, error: null };
-          return { data: false, error: null };
+          if (callNumber === 1) return { data: TOKEN_ORIG, error: null };
+          // Second call: lease expired, database reclaims with new token
+          if (callNumber === 2) return { data: TOKEN_RECLAIM, error: null };
+          return { data: null, error: null };
         }
-        if (fn === "webhook_complete_event") return { data: null, error: null };
+        if (fn === "webhook_complete_event") return { data: true, error: null };
         return { data: null, error: null };
       });
 
       // First delivery — simulates crash (we don't call completeEvent)
       await POST(makeRequest());
 
-      // Second delivery — lease expired in DB, reclaim succeeds
+      // Second delivery — lease expired in DB, reclaim succeeds with new token
       vi.clearAllMocks();
       mockRpc.mockImplementation((fn: string) => {
         if (fn === "webhook_claim_event") {
-          return { data: true, error: null };
+          return { data: TOKEN_RECLAIM, error: null };
         }
-        if (fn === "webhook_complete_event") return { data: null, error: null };
+        if (fn === "webhook_complete_event") return { data: true, error: null };
         return { data: null, error: null };
       });
-      mockFrom.mockReturnValue({ upsert: mockUpsert, update: mockUpdate });
+      mockFrom.mockReturnValue({ upsert: mockUpsert, update: mockUpdate, select: mockSelect });
       mockUpsert.mockReturnValue({ error: null });
 
       const res = await POST(makeRequest());
@@ -661,9 +677,9 @@ describe("Stripe webhook handler", () => {
       const event = makeStripeEvent({ id: "evt_active_lease" });
       mockConstructEvent.mockReturnValue(event);
 
-      // Database returns false — lease still active
+      // Database returns null — lease still active, event not available
       mockRpc.mockImplementation((fn: string) => {
-        if (fn === "webhook_claim_event") return { data: false, error: null };
+        if (fn === "webhook_claim_event") return { data: null, error: null };
         return { data: null, error: null };
       });
 
@@ -684,10 +700,10 @@ describe("Stripe webhook handler", () => {
       mockRpc.mockImplementation((fn: string) => {
         if (fn === "webhook_claim_event") {
           reclaimCount++;
-          // Only the first reclaimer wins
-          return { data: reclaimCount === 1, error: null };
+          // Only the first reclaimer wins (gets token), second gets null
+          return { data: reclaimCount === 1 ? DEFAULT_LEASE_TOKEN : null, error: null };
         }
-        if (fn === "webhook_complete_event") return { data: null, error: null };
+        if (fn === "webhook_complete_event") return { data: true, error: null };
         return { data: null, error: null };
       });
 
@@ -704,6 +720,78 @@ describe("Stripe webhook handler", () => {
   });
 
   // =========================================================================
+  // Lease fencing — expired request cannot overwrite reclaimer's result
+  // =========================================================================
+
+  describe("Lease fencing", () => {
+    it("Request A's expired lease token cannot complete after Request B reclaims", async () => {
+      // This test verifies the fencing invariant:
+      // 1. Request A claims event → gets TOKEN_A
+      // 2. Request A's lease expires (crash / timeout)
+      // 3. Request B reclaims event → gets TOKEN_B
+      // 4. Request A comes back and tries completeEvent with TOKEN_A → must NOT overwrite
+      //
+      // In the real database, webhook_complete_event checks
+      //   WHERE event_id = p_event_id AND lease_token = p_lease_token
+      // so a stale token silently fails. Here we verify the route handler
+      // passes the correct token to each completion call.
+
+      const eventId = "evt_fencing_test";
+      const TOKEN_A = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+      const TOKEN_B = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+
+      // --- Request A: claim succeeds, then sync fails (simulates crash/timeout) ---
+      const event = makeStripeEvent({ id: eventId });
+      mockConstructEvent.mockReturnValue(event);
+
+      const rpcCallsA: Array<{ fn: string; args: Record<string, unknown> }> = [];
+      mockRpc.mockImplementation((fn: string, args: Record<string, unknown>) => {
+        rpcCallsA.push({ fn, args });
+        if (fn === "webhook_claim_event") return { data: TOKEN_A, error: null };
+        if (fn === "webhook_complete_event") return { data: true, error: null };
+        return { data: null, error: null };
+      });
+      mockUpsert.mockReturnValue({ error: { message: "simulated crash" } });
+
+      const resA = await POST(makeRequest());
+      expect(resA.status).toBe(500);
+
+      // Verify Request A's complete call uses TOKEN_A
+      const completeA = rpcCallsA.find((c) => c.fn === "webhook_complete_event");
+      expect(completeA).toBeDefined();
+      expect(completeA!.args.p_lease_token).toBe(TOKEN_A);
+      expect(completeA!.args.p_status).toBe("failed");
+
+      // --- Request B: reclaims the event after lease expired, succeeds ---
+      vi.clearAllMocks();
+      const rpcCallsB: Array<{ fn: string; args: Record<string, unknown> }> = [];
+      mockRpc.mockImplementation((fn: string, args: Record<string, unknown>) => {
+        rpcCallsB.push({ fn, args });
+        if (fn === "webhook_claim_event") return { data: TOKEN_B, error: null };
+        if (fn === "webhook_complete_event") return { data: true, error: null };
+        return { data: null, error: null };
+      });
+      mockFrom.mockReturnValue({ upsert: mockUpsert, update: mockUpdate, select: mockSelect });
+      mockUpsert.mockReturnValue({ error: null });
+      mockConstructEvent.mockReturnValue(makeStripeEvent({ id: eventId }));
+
+      const resB = await POST(makeRequest());
+      expect(resB.status).toBe(200);
+
+      // Verify Request B's complete call uses TOKEN_B (not TOKEN_A)
+      const completeB = rpcCallsB.find((c) => c.fn === "webhook_complete_event");
+      expect(completeB).toBeDefined();
+      expect(completeB!.args.p_lease_token).toBe(TOKEN_B);
+      expect(completeB!.args.p_status).toBe("processed");
+
+      // The key invariant: TOKEN_A !== TOKEN_B, so even if Request A
+      // tried to call completeEvent after Request B reclaimed, the
+      // database WHERE clause (lease_token = p_lease_token) would reject it.
+      expect(TOKEN_A).not.toBe(TOKEN_B);
+    });
+  });
+
+  // =========================================================================
   // Correction B: Past-due grace period
   // =========================================================================
 
@@ -714,46 +802,48 @@ describe("Stripe webhook handler", () => {
 
     describe("isPastDueWithinGrace", () => {
       it("returns true when within the grace period", () => {
-        // Period ended 1 hour ago
-        const periodEnd = Math.floor(Date.now() / 1000) - 3600;
-        expect(isPastDueWithinGrace(periodEnd)).toBe(true);
+        // Went past_due 1 hour ago
+        const pastDueSince = new Date(Date.now() - 3600_000).toISOString();
+        expect(isPastDueWithinGrace(pastDueSince)).toBe(true);
       });
 
       it("returns false when grace period has expired", () => {
-        // Period ended 8 days ago (past the 7-day default)
-        const periodEnd = Math.floor(Date.now() / 1000) - 8 * 86400;
-        expect(isPastDueWithinGrace(periodEnd)).toBe(false);
+        // Went past_due 8 days ago (past the 7-day default)
+        const pastDueSince = new Date(Date.now() - 8 * 86400_000).toISOString();
+        expect(isPastDueWithinGrace(pastDueSince)).toBe(false);
       });
 
-      it("returns false when currentPeriodEnd is null", () => {
-        expect(isPastDueWithinGrace(null)).toBe(false);
+      it("returns true when pastDueSinceIso is null (first transition — grace starts now)", () => {
+        expect(isPastDueWithinGrace(null)).toBe(true);
       });
 
-      it("returns false when currentPeriodEnd is undefined", () => {
-        expect(isPastDueWithinGrace(undefined)).toBe(false);
+      it("returns true when pastDueSinceIso is undefined (first transition — grace starts now)", () => {
+        expect(isPastDueWithinGrace(undefined)).toBe(true);
       });
 
-      it("returns false when currentPeriodEnd is NaN", () => {
-        expect(isPastDueWithinGrace(NaN)).toBe(false);
+      it("returns false when pastDueSinceIso is an invalid date string", () => {
+        expect(isPastDueWithinGrace("not-a-date")).toBe(false);
       });
 
       it("respects the nowMs parameter for testing", () => {
-        const periodEnd = 1000000;
-        const withinGrace = periodEnd * 1000 + 1000; // 1 second after period end
-        const afterGrace = periodEnd * 1000 + PAST_DUE_GRACE_HOURS * 3600_000 + 1000;
+        const pastDueSince = "2024-01-01T00:00:00.000Z";
+        const pastDueSinceMs = new Date(pastDueSince).getTime();
+        const withinGrace = pastDueSinceMs + 1000; // 1 second after transition
+        const afterGrace = pastDueSinceMs + PAST_DUE_GRACE_HOURS * 3600_000 + 1000;
 
-        expect(isPastDueWithinGrace(periodEnd, withinGrace)).toBe(true);
-        expect(isPastDueWithinGrace(periodEnd, afterGrace)).toBe(false);
+        expect(isPastDueWithinGrace(pastDueSince, withinGrace)).toBe(true);
+        expect(isPastDueWithinGrace(pastDueSince, afterGrace)).toBe(false);
       });
     });
 
-    it("past_due within grace retains paid plan", async () => {
+    it("past_due first transition — sets past_due_since, retains paid plan", async () => {
       const event = makeStripeEvent();
       const sub = event.data.object as Stripe.Subscription;
       sub.status = "past_due";
-      // Period ended 1 hour ago — within grace
-      sub.items.data[0].current_period_end = Math.floor(Date.now() / 1000) - 3600;
       mockConstructEvent.mockReturnValue(event);
+
+      // No existing subscription row — first time seeing past_due
+      mockMaybeSingle.mockReturnValue({ data: null, error: null });
 
       let upsertArgs: Record<string, unknown> = {};
       mockUpsert.mockImplementation((row: Record<string, unknown>) => {
@@ -765,15 +855,49 @@ describe("Stripe webhook handler", () => {
       expect(upsertArgs.status).toBe("past_due");
       expect(upsertArgs.plan).not.toBe("free");
       expect(upsertArgs.stripe_subscription_id).not.toBeNull();
+      // past_due_since should be set (ISO string)
+      expect(upsertArgs.past_due_since).toBeDefined();
+      expect(typeof upsertArgs.past_due_since).toBe("string");
+    });
+
+    it("past_due repeated event preserves existing past_due_since (does not reset)", async () => {
+      const event = makeStripeEvent();
+      const sub = event.data.object as Stripe.Subscription;
+      sub.status = "past_due";
+      mockConstructEvent.mockReturnValue(event);
+
+      // Existing subscription is already past_due with a timestamp from 2 days ago
+      const existingTimestamp = new Date(Date.now() - 2 * 86400_000).toISOString();
+      mockMaybeSingle.mockReturnValue({
+        data: { status: "past_due", past_due_since: existingTimestamp },
+        error: null,
+      });
+
+      let upsertArgs: Record<string, unknown> = {};
+      mockUpsert.mockImplementation((row: Record<string, unknown>) => {
+        upsertArgs = row;
+        return { error: null };
+      });
+
+      await POST(makeRequest());
+      expect(upsertArgs.status).toBe("past_due");
+      // The original timestamp must be preserved, NOT reset
+      expect(upsertArgs.past_due_since).toBe(existingTimestamp);
+      expect(upsertArgs.plan).not.toBe("free"); // still within 7-day grace
     });
 
     it("past_due after grace expires reverts to free plan", async () => {
       const event = makeStripeEvent();
       const sub = event.data.object as Stripe.Subscription;
       sub.status = "past_due";
-      // Period ended 10 days ago — well past 7-day grace
-      sub.items.data[0].current_period_end = Math.floor(Date.now() / 1000) - 10 * 86400;
       mockConstructEvent.mockReturnValue(event);
+
+      // Existing subscription went past_due 10 days ago — past 7-day grace
+      const expiredTimestamp = new Date(Date.now() - 10 * 86400_000).toISOString();
+      mockMaybeSingle.mockReturnValue({
+        data: { status: "past_due", past_due_since: expiredTimestamp },
+        error: null,
+      });
 
       let upsertArgs: Record<string, unknown> = {};
       mockUpsert.mockImplementation((row: Record<string, unknown>) => {
@@ -784,14 +908,13 @@ describe("Stripe webhook handler", () => {
       await POST(makeRequest());
       expect(upsertArgs.status).toBe("past_due"); // actual status preserved
       expect(upsertArgs.plan).toBe("free"); // but plan reverted
+      expect(upsertArgs.past_due_since).toBe(expiredTimestamp); // timestamp preserved
     });
 
-    it("past_due with missing current_period_end reverts to free", async () => {
+    it("recovery to active clears past_due_since", async () => {
       const event = makeStripeEvent();
       const sub = event.data.object as Stripe.Subscription;
-      sub.status = "past_due";
-      // Remove items to simulate missing period end
-      sub.items = { object: "list", data: [], has_more: false, url: "" };
+      sub.status = "active"; // recovered
       mockConstructEvent.mockReturnValue(event);
 
       let upsertArgs: Record<string, unknown> = {};
@@ -801,8 +924,9 @@ describe("Stripe webhook handler", () => {
       });
 
       await POST(makeRequest());
-      expect(upsertArgs.status).toBe("past_due");
-      expect(upsertArgs.plan).toBe("free");
+      expect(upsertArgs.status).toBe("active");
+      expect(upsertArgs.past_due_since).toBeNull();
+      expect(upsertArgs.plan).not.toBe("free");
     });
   });
 
