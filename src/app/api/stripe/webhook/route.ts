@@ -98,26 +98,37 @@ async function claimEvent(
 
 /**
  * Mark an event as processed or failed, fenced by lease token.
- * If the token doesn't match (because another request reclaimed the event
- * after our lease expired), the completion silently does nothing — this is
- * the correct behavior because the reclaimer is now responsible.
+ *
+ * Returns true if the token matched and the row was updated, false if the
+ * token was stale (another request reclaimed the event after our lease
+ * expired). The caller can use this to decide whether to log a warning.
+ *
+ * On RPC error, returns false and logs — the subscription update already
+ * succeeded or failed, and the event will be cleaned up by retention or
+ * reclaimed on retry.
  */
 async function completeEvent(
   admin: ReturnType<typeof createAdminClient>,
   eventId: string,
   status: "processed" | "failed",
   leaseToken: string,
-): Promise<void> {
-  const { error } = await admin.rpc("webhook_complete_event", {
+): Promise<boolean> {
+  const { data, error } = await admin.rpc("webhook_complete_event", {
     p_event_id: eventId,
     p_status: status,
     p_lease_token: leaseToken,
   });
   if (error) {
     console.error("[webhook] complete_event RPC failed", error);
-    // Don't throw — the subscription update already succeeded or failed.
-    // The event will be cleaned up by retention, or reclaimed on retry.
+    return false;
   }
+  if (data === false) {
+    console.warn(
+      `[webhook] stale lease token for event ${eventId} — ` +
+      "another worker has reclaimed this event",
+    );
+  }
+  return !!data;
 }
 
 // ---------------------------------------------------------------------------
@@ -217,28 +228,47 @@ export async function POST(request: Request) {
     let pastDueSince: string | null = null;
 
     if (sub.status === "past_due" && event.type !== "customer.subscription.deleted") {
-      // Read existing subscription to check if already past_due
+      // Read existing subscription to check if already past_due.
+      // FAIL CLOSED: if the lookup fails, we cannot determine whether this is
+      // a first transition or a repeated event. Deny paid access to prevent
+      // indefinite grace from an unreliable database read.
       const existingQuery = userId
         ? admin.from("subscriptions").select("past_due_since, status").eq("owner_id", userId).maybeSingle()
         : admin.from("subscriptions").select("past_due_since, status").eq("stripe_customer_id", customerId).maybeSingle();
 
-      const { data: existing } = await existingQuery;
+      const { data: existing, error: lookupError } = await existingQuery;
 
-      if (existing?.status === "past_due" && existing.past_due_since) {
-        // Already past_due — preserve the existing timestamp (do not reset)
-        pastDueSince = existing.past_due_since;
-      } else {
-        // First transition into past_due — set the anchor now
-        pastDueSince = new Date().toISOString();
-      }
-
-      // Check whether the grace period has expired
-      if (!isPastDueWithinGrace(pastDueSince)) {
+      if (lookupError) {
+        // Database lookup failed — fail closed. We cannot safely determine
+        // the grace-period start, so deny paid access. The subscription sync
+        // below will still persist the status, and the next event can retry.
+        console.error("[webhook] past_due lookup failed, failing closed", lookupError);
         entitlement = {
           ...entitlement,
           plan: "free",
           hasAccess: false,
         };
+        // pastDueSince stays null — the upsert will NOT set a timestamp,
+        // so the next event that succeeds will correctly establish it.
+      } else if (existing?.status === "past_due" && existing.past_due_since) {
+        // Already past_due — preserve the existing timestamp (do not reset)
+        pastDueSince = existing.past_due_since;
+
+        // Check whether the grace period has expired
+        if (!isPastDueWithinGrace(pastDueSince)) {
+          entitlement = {
+            ...entitlement,
+            plan: "free",
+            hasAccess: false,
+          };
+        }
+      } else {
+        // First transition into past_due — set the anchor now.
+        // The timestamp will be persisted in the upsert below. If the upsert
+        // fails, the entire sync fails and returns 500 — Stripe retries,
+        // so the timestamp is never set without being persisted.
+        pastDueSince = new Date().toISOString();
+        // First transition: within grace by definition.
       }
     }
     // For non-past_due statuses, past_due_since is null (cleared on recovery)
