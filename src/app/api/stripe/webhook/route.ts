@@ -6,6 +6,7 @@ import {
   planForPrice,
   isHandledEvent,
   entitlementForStatus,
+  isPastDueWithinGrace,
 } from "@/lib/billing/stripe";
 import { env } from "@/lib/env";
 
@@ -15,6 +16,55 @@ import { env } from "@/lib/env";
 
 /** Maximum webhook body size in bytes. Stripe webhooks are typically 2–10 KB. */
 const MAX_BODY_BYTES = 65_536; // 64 KB
+
+// ---------------------------------------------------------------------------
+// Streaming body reader
+// ---------------------------------------------------------------------------
+
+/**
+ * Read the request body with a strict byte limit enforced at the stream level.
+ * This prevents buffering an arbitrarily large body before checking its size.
+ *
+ * Returns the body as a string, or null if the limit was exceeded.
+ */
+async function readBodyWithLimit(
+  request: Request,
+  maxBytes: number,
+): Promise<string | null> {
+  const body = request.body;
+  if (!body) return "";
+
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        // Cancel the remaining stream and reject
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  // Decode the concatenated chunks to a string
+  const decoder = new TextDecoder();
+  if (chunks.length === 1) return decoder.decode(chunks[0]);
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return decoder.decode(merged);
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -84,13 +134,12 @@ export async function POST(request: Request) {
     );
   }
 
-  // ---- Read raw body and verify signature ----
-  // constructEvent verifies HMAC signature AND checks timestamp tolerance
-  // using the Stripe SDK's default (300 seconds). We rely on that — no
-  // separate timestamp verification layer.
-  const rawBody = await request.text();
-
-  if (rawBody.length > MAX_BODY_BYTES) {
+  // ---- Read raw body with streaming byte limit ----
+  // Enforces the size limit at the stream level so we never buffer an
+  // arbitrarily large body. Content-Length was already checked above for
+  // the fast-rejection path; this protects against missing or lying headers.
+  const rawBody = await readBodyWithLimit(request, MAX_BODY_BYTES);
+  if (rawBody === null) {
     return NextResponse.json(
       { error: "Request body too large" },
       { status: 413 },
@@ -145,9 +194,23 @@ export async function POST(request: Request) {
       typeof sub.customer === "string" ? sub.customer : sub.customer.id;
 
     // Map Stripe status to Verse entitlement using documented policy.
-    const entitlement = event.type === "customer.subscription.deleted"
+    let entitlement = event.type === "customer.subscription.deleted"
       ? entitlementForStatus("canceled")
       : entitlementForStatus(sub.status);
+
+    // For past_due subscriptions, enforce the configurable grace period.
+    // If the grace window has expired, revoke paid access but preserve
+    // the actual Stripe status so the UI can still show "past_due".
+    if (sub.status === "past_due" && event.type !== "customer.subscription.deleted") {
+      const periodEnd = item?.current_period_end ?? null;
+      if (!isPastDueWithinGrace(periodEnd)) {
+        entitlement = {
+          ...entitlement,
+          plan: "free",
+          hasAccess: false,
+        };
+      }
+    }
 
     // Determine the plan: use price-based lookup for statuses that keep access,
     // fall through to "free" for statuses that revoke it.

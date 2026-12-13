@@ -41,6 +41,53 @@ export function isHandledEvent(type: string): type is HandledWebhookEvent {
 }
 
 // ---------------------------------------------------------------------------
+// Past-due grace period.
+//
+// When a subscription enters "past_due", Stripe keeps retrying payment for
+// a configurable period. We grant continued access for a limited time so
+// the author can fix their payment method, but NOT indefinitely.
+//
+// This value is the maximum number of hours after the billing period ended
+// (current_period_end) that a past_due subscription retains paid access.
+// After this window, access reverts to free even if Stripe hasn't canceled
+// the subscription yet. The UI should warn the author during the grace period.
+//
+// Default: 168 hours (7 days). Configure via PAST_DUE_GRACE_HOURS env var.
+// ---------------------------------------------------------------------------
+
+export const PAST_DUE_GRACE_HOURS = (() => {
+  const raw = process.env.PAST_DUE_GRACE_HOURS;
+  if (!raw) return 168; // 7 days
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return 168;
+  return parsed;
+})();
+
+/**
+ * Check whether a past_due subscription is still within its grace period.
+ *
+ * @param currentPeriodEndUnix - Unix timestamp of the billing period end
+ *   (from subscription item's current_period_end).
+ * @param nowMs - Current time in milliseconds (default: Date.now()).
+ *   Exposed for testing.
+ * @returns true if the grace period has NOT expired (access should continue).
+ */
+export function isPastDueWithinGrace(
+  currentPeriodEndUnix: number | null | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  // If we don't have a billing period end, we cannot verify the grace
+  // window — deny access to be safe.
+  if (currentPeriodEndUnix == null || !Number.isFinite(currentPeriodEndUnix)) {
+    return false;
+  }
+
+  const periodEndMs = currentPeriodEndUnix * 1000;
+  const graceDeadlineMs = periodEndMs + PAST_DUE_GRACE_HOURS * 3600_000;
+  return nowMs < graceDeadlineMs;
+}
+
+// ---------------------------------------------------------------------------
 // Subscription status → Verse entitlement mapping.
 //
 // Stripe subscription statuses (as of Stripe API 2024-12):
@@ -49,8 +96,9 @@ export function isHandledEvent(type: string): type is HandledWebhookEvent {
 //
 // Design policy:
 //   - Only "active" and "trialing" grant full paid access.
-//   - "past_due" gets a grace period: access continues, but we store the
-//     real status so the UI can warn the author to update payment.
+//   - "past_due" gets a grace period with a configurable duration
+//     (PAST_DUE_GRACE_HOURS). The webhook handler checks the grace window
+//     against current_period_end before granting access.
 //   - All other statuses revert to free.
 //   - Unknown statuses default to free as a safety measure — never grant
 //     paid access for unrecognized values.

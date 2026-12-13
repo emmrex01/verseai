@@ -45,6 +45,8 @@ import { POST } from "@/app/api/stripe/webhook/route";
 import {
   isHandledEvent,
   entitlementForStatus,
+  isPastDueWithinGrace,
+  PAST_DUE_GRACE_HOURS,
   HANDLED_WEBHOOK_EVENTS,
 } from "@/lib/billing/stripe";
 
@@ -603,6 +605,265 @@ describe("Stripe webhook handler", () => {
         "customer.subscription.updated",
         "customer.subscription.deleted",
       ]);
+    });
+  });
+
+  // =========================================================================
+  // Correction A: Abandoned processing lease / stuck events
+  // =========================================================================
+
+  describe("Abandoned processing lease (Correction A)", () => {
+    it("reclaims an event after the processing lease expires", async () => {
+      // This tests the concept: the claim function in the database uses a
+      // lease timeout. Here we verify the route handler works correctly
+      // when the database allows reclaim (returns true for a previously-stuck event).
+      const eventId = "evt_stuck_reclaim";
+      const event = makeStripeEvent({ id: eventId });
+      mockConstructEvent.mockReturnValue(event);
+
+      let callNumber = 0;
+      mockRpc.mockImplementation((fn: string) => {
+        if (fn === "webhook_claim_event") {
+          callNumber++;
+          // First call: claim succeeds (original processing)
+          // But we simulate a crash — completeEvent never called
+          if (callNumber === 1) return { data: true, error: null };
+          // Second call: lease expired, database reclaims
+          if (callNumber === 2) return { data: true, error: null };
+          return { data: false, error: null };
+        }
+        if (fn === "webhook_complete_event") return { data: null, error: null };
+        return { data: null, error: null };
+      });
+
+      // First delivery — simulates crash (we don't call completeEvent)
+      await POST(makeRequest());
+
+      // Second delivery — lease expired in DB, reclaim succeeds
+      vi.clearAllMocks();
+      mockRpc.mockImplementation((fn: string) => {
+        if (fn === "webhook_claim_event") {
+          return { data: true, error: null };
+        }
+        if (fn === "webhook_complete_event") return { data: null, error: null };
+        return { data: null, error: null };
+      });
+      mockFrom.mockReturnValue({ upsert: mockUpsert, update: mockUpdate });
+      mockUpsert.mockReturnValue({ error: null });
+
+      const res = await POST(makeRequest());
+      expect(res.status).toBe(200);
+      // The reclaimed event should be fully processed
+      expect(mockFrom).toHaveBeenCalledWith("subscriptions");
+    });
+
+    it("does not reclaim an event that is still within lease timeout", async () => {
+      const event = makeStripeEvent({ id: "evt_active_lease" });
+      mockConstructEvent.mockReturnValue(event);
+
+      // Database returns false — lease still active
+      mockRpc.mockImplementation((fn: string) => {
+        if (fn === "webhook_claim_event") return { data: false, error: null };
+        return { data: null, error: null };
+      });
+
+      const res = await POST(makeRequest());
+      expect(res.status).toBe(200);
+      const json = await res.json();
+      expect(json.received).toBe(true);
+      // Should NOT have written to subscriptions
+      expect(mockFrom).not.toHaveBeenCalled();
+    });
+
+    it("concurrent reclaim attempts — only one wins via FOR UPDATE lock", async () => {
+      const eventId = "evt_concurrent_reclaim";
+      const event = makeStripeEvent({ id: eventId });
+      mockConstructEvent.mockReturnValue(event);
+
+      let reclaimCount = 0;
+      mockRpc.mockImplementation((fn: string) => {
+        if (fn === "webhook_claim_event") {
+          reclaimCount++;
+          // Only the first reclaimer wins
+          return { data: reclaimCount === 1, error: null };
+        }
+        if (fn === "webhook_complete_event") return { data: null, error: null };
+        return { data: null, error: null };
+      });
+
+      const [res1, res2] = await Promise.all([
+        POST(makeRequest()),
+        POST(makeRequest()),
+      ]);
+
+      expect(res1.status).toBe(200);
+      expect(res2.status).toBe(200);
+      // Only one processed
+      expect(mockFrom).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // =========================================================================
+  // Correction B: Past-due grace period
+  // =========================================================================
+
+  describe("Past-due grace period (Correction B)", () => {
+    it("PAST_DUE_GRACE_HOURS defaults to 168 (7 days)", () => {
+      expect(PAST_DUE_GRACE_HOURS).toBe(168);
+    });
+
+    describe("isPastDueWithinGrace", () => {
+      it("returns true when within the grace period", () => {
+        // Period ended 1 hour ago
+        const periodEnd = Math.floor(Date.now() / 1000) - 3600;
+        expect(isPastDueWithinGrace(periodEnd)).toBe(true);
+      });
+
+      it("returns false when grace period has expired", () => {
+        // Period ended 8 days ago (past the 7-day default)
+        const periodEnd = Math.floor(Date.now() / 1000) - 8 * 86400;
+        expect(isPastDueWithinGrace(periodEnd)).toBe(false);
+      });
+
+      it("returns false when currentPeriodEnd is null", () => {
+        expect(isPastDueWithinGrace(null)).toBe(false);
+      });
+
+      it("returns false when currentPeriodEnd is undefined", () => {
+        expect(isPastDueWithinGrace(undefined)).toBe(false);
+      });
+
+      it("returns false when currentPeriodEnd is NaN", () => {
+        expect(isPastDueWithinGrace(NaN)).toBe(false);
+      });
+
+      it("respects the nowMs parameter for testing", () => {
+        const periodEnd = 1000000;
+        const withinGrace = periodEnd * 1000 + 1000; // 1 second after period end
+        const afterGrace = periodEnd * 1000 + PAST_DUE_GRACE_HOURS * 3600_000 + 1000;
+
+        expect(isPastDueWithinGrace(periodEnd, withinGrace)).toBe(true);
+        expect(isPastDueWithinGrace(periodEnd, afterGrace)).toBe(false);
+      });
+    });
+
+    it("past_due within grace retains paid plan", async () => {
+      const event = makeStripeEvent();
+      const sub = event.data.object as Stripe.Subscription;
+      sub.status = "past_due";
+      // Period ended 1 hour ago — within grace
+      sub.items.data[0].current_period_end = Math.floor(Date.now() / 1000) - 3600;
+      mockConstructEvent.mockReturnValue(event);
+
+      let upsertArgs: Record<string, unknown> = {};
+      mockUpsert.mockImplementation((row: Record<string, unknown>) => {
+        upsertArgs = row;
+        return { error: null };
+      });
+
+      await POST(makeRequest());
+      expect(upsertArgs.status).toBe("past_due");
+      expect(upsertArgs.plan).not.toBe("free");
+      expect(upsertArgs.stripe_subscription_id).not.toBeNull();
+    });
+
+    it("past_due after grace expires reverts to free plan", async () => {
+      const event = makeStripeEvent();
+      const sub = event.data.object as Stripe.Subscription;
+      sub.status = "past_due";
+      // Period ended 10 days ago — well past 7-day grace
+      sub.items.data[0].current_period_end = Math.floor(Date.now() / 1000) - 10 * 86400;
+      mockConstructEvent.mockReturnValue(event);
+
+      let upsertArgs: Record<string, unknown> = {};
+      mockUpsert.mockImplementation((row: Record<string, unknown>) => {
+        upsertArgs = row;
+        return { error: null };
+      });
+
+      await POST(makeRequest());
+      expect(upsertArgs.status).toBe("past_due"); // actual status preserved
+      expect(upsertArgs.plan).toBe("free"); // but plan reverted
+    });
+
+    it("past_due with missing current_period_end reverts to free", async () => {
+      const event = makeStripeEvent();
+      const sub = event.data.object as Stripe.Subscription;
+      sub.status = "past_due";
+      // Remove items to simulate missing period end
+      sub.items = { object: "list", data: [], has_more: false, url: "" };
+      mockConstructEvent.mockReturnValue(event);
+
+      let upsertArgs: Record<string, unknown> = {};
+      mockUpsert.mockImplementation((row: Record<string, unknown>) => {
+        upsertArgs = row;
+        return { error: null };
+      });
+
+      await POST(makeRequest());
+      expect(upsertArgs.status).toBe("past_due");
+      expect(upsertArgs.plan).toBe("free");
+    });
+  });
+
+  // =========================================================================
+  // Correction C: Streaming body limit enforcement
+  // =========================================================================
+
+  describe("Streaming body limit enforcement (Correction C)", () => {
+    it("rejects oversized body even when Content-Length is missing", async () => {
+      const bigBody = "x".repeat(70_000);
+      const req = new Request("https://verse.test/api/stripe/webhook", {
+        method: "POST",
+        body: bigBody,
+        headers: { "stripe-signature": "t=12345,v1=abc123" },
+        // No content-length header
+      });
+      const res = await POST(req);
+      expect(res.status).toBe(413);
+    });
+
+    it("rejects oversized body when Content-Length lies (understates size)", async () => {
+      const bigBody = "x".repeat(70_000);
+      const req = new Request("https://verse.test/api/stripe/webhook", {
+        method: "POST",
+        body: bigBody,
+        headers: {
+          "stripe-signature": "t=12345,v1=abc123",
+          "content-length": "100", // lies about size
+        },
+      });
+      const res = await POST(req);
+      expect(res.status).toBe(413);
+    });
+
+    it("accepts body within the 64KB limit", async () => {
+      const normalBody = "x".repeat(1000);
+      const event = makeStripeEvent();
+      mockConstructEvent.mockReturnValue(event);
+
+      const req = makeRequest(normalBody);
+      const res = await POST(req);
+      expect(res.status).toBe(200);
+    });
+
+    it("accepts empty body (rejected by signature verification, not body limit)", async () => {
+      mockConstructEvent.mockImplementation(() => {
+        throw new Error("No signatures found");
+      });
+      const req = new Request("https://verse.test/api/stripe/webhook", {
+        method: "POST",
+        body: "",
+        headers: {
+          "stripe-signature": "t=12345,v1=abc123",
+          "content-length": "0",
+        },
+      });
+      const res = await POST(req);
+      // Should fail at signature, not body limit
+      expect(res.status).toBe(400);
+      const json = await res.json();
+      expect(json.error).toBe("Invalid signature");
     });
   });
 });

@@ -6,6 +6,9 @@
 -- Lifecycle: processing → processed | failed
 -- A concurrent INSERT on the same event_id hits the PK constraint and
 -- gets safely rejected. Failed events can be retried on the next delivery.
+-- Processing events whose lease has expired (configurable timeout, default
+-- 5 minutes) can also be reclaimed, preventing permanently stuck events
+-- when a server crashes mid-processing.
 
 
 -- ---------------------------------------------------------------------------
@@ -17,13 +20,13 @@ CREATE TABLE IF NOT EXISTS public.processed_webhook_events (
   event_type    text        NOT NULL,
   status        text        NOT NULL DEFAULT 'processing'
                             CHECK (status IN ('processing', 'processed', 'failed')),
-  processed_at  timestamptz NOT NULL DEFAULT now(),
+  processing_started_at  timestamptz NOT NULL DEFAULT now(),
   completed_at  timestamptz
 );
 
 -- BRIN index for efficient time-based cleanup of old records.
-CREATE INDEX IF NOT EXISTS idx_webhook_events_processed_at_brin
-  ON public.processed_webhook_events USING brin (processed_at);
+CREATE INDEX IF NOT EXISTS idx_webhook_events_processing_started_at_brin
+  ON public.processed_webhook_events USING brin (processing_started_at);
 
 
 -- ---------------------------------------------------------------------------
@@ -35,10 +38,17 @@ CREATE INDEX IF NOT EXISTS idx_webhook_events_processed_at_brin
 --
 -- A 'failed' event can be reclaimed: the function flips it back to 'processing'
 -- so Stripe retries succeed after transient errors.
+--
+-- A 'processing' event whose lease has expired (processing_started_at older
+-- than p_lease_timeout_seconds) can also be reclaimed. This prevents events
+-- from getting permanently stuck when a server crashes after claiming but
+-- before completing. The lease ensures two active workers never process the
+-- same event simultaneously — only expired leases are reclaimed.
 
 CREATE OR REPLACE FUNCTION public.webhook_claim_event(
-  p_event_id   text,
-  p_event_type text
+  p_event_id              text,
+  p_event_type            text,
+  p_lease_timeout_seconds int DEFAULT 300  -- 5 minutes
 )
 RETURNS boolean
 LANGUAGE plpgsql
@@ -47,7 +57,8 @@ SECURITY INVOKER
 SET search_path = public
 AS $$
 DECLARE
-  existing_status text;
+  existing_status           text;
+  existing_processing_start timestamptz;
 BEGIN
   -- Fast path: try to insert first. This succeeds for the first delivery.
   BEGIN
@@ -59,29 +70,42 @@ BEGIN
     NULL;
   END;
 
-  -- If we get here, the event already exists. Check status.
-  SELECT status INTO existing_status
+  -- If we get here, the event already exists. Lock the row to prevent
+  -- concurrent reclaim races.
+  SELECT status, processing_started_at
+    INTO existing_status, existing_processing_start
     FROM public.processed_webhook_events
    WHERE event_id = p_event_id
-     FOR UPDATE;  -- lock the row to prevent concurrent reclaim races
+     FOR UPDATE;
 
   -- Already processed: skip.
   IF existing_status = 'processed' THEN
     RETURN FALSE;
   END IF;
 
-  -- Still processing by another delivery: skip (let it finish).
+  -- Still processing: check whether the lease has expired.
   IF existing_status = 'processing' THEN
-    RETURN FALSE;
+    IF existing_processing_start + make_interval(secs => p_lease_timeout_seconds) > now() THEN
+      -- Lease still active — another worker is processing. Skip.
+      RETURN FALSE;
+    END IF;
+    -- Lease expired — the original worker likely crashed. Reclaim.
+    UPDATE public.processed_webhook_events
+       SET status                = 'processing',
+           event_type            = p_event_type,
+           processing_started_at = now(),
+           completed_at          = NULL
+     WHERE event_id = p_event_id;
+    RETURN TRUE;
   END IF;
 
   -- Failed: allow retry by reclaiming.
   IF existing_status = 'failed' THEN
     UPDATE public.processed_webhook_events
-       SET status       = 'processing',
-           event_type   = p_event_type,
-           processed_at = now(),
-           completed_at = NULL
+       SET status                = 'processing',
+           event_type            = p_event_type,
+           processing_started_at = now(),
+           completed_at          = NULL
      WHERE event_id = p_event_id;
     RETURN TRUE;
   END IF;
@@ -136,7 +160,7 @@ DECLARE
   removed bigint;
 BEGIN
   DELETE FROM public.processed_webhook_events
-   WHERE processed_at < now() - make_interval(hours => retention_hours);
+   WHERE processing_started_at < now() - make_interval(hours => retention_hours);
   GET DIAGNOSTICS removed = ROW_COUNT;
   RETURN removed;
 END;
@@ -155,8 +179,8 @@ ALTER TABLE public.processed_webhook_events ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.processed_webhook_events FROM PUBLIC;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.processed_webhook_events TO service_role;
 
-REVOKE EXECUTE ON FUNCTION public.webhook_claim_event(text, text) FROM PUBLIC;
-GRANT  EXECUTE ON FUNCTION public.webhook_claim_event(text, text) TO service_role;
+REVOKE EXECUTE ON FUNCTION public.webhook_claim_event(text, text, int) FROM PUBLIC;
+GRANT  EXECUTE ON FUNCTION public.webhook_claim_event(text, text, int) TO service_role;
 
 REVOKE EXECUTE ON FUNCTION public.webhook_complete_event(text, text) FROM PUBLIC;
 GRANT  EXECUTE ON FUNCTION public.webhook_complete_event(text, text) TO service_role;
