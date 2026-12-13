@@ -142,7 +142,7 @@ describe("hashIp", () => {
 
   it("works in production when IP_HASH_SALT is configured", () => {
     vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("IP_HASH_SALT", "strong-production-secret-123");
+    vi.stubEnv("IP_HASH_SALT", "strong-production-secret-12345678");
     expect(() => hashIp("1.2.3.4")).not.toThrow();
     const hash = hashIp("1.2.3.4");
     expect(hash).toMatch(/^[0-9a-f]{64}$/);

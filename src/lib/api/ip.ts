@@ -239,12 +239,24 @@ export function getClientIp(headers: RequestHeaders): string {
  */
 function getHashSalt(): string {
   const salt = process.env.IP_HASH_SALT;
-  if (salt) return salt;
+  const isProduction = process.env.NODE_ENV === "production";
 
-  if (process.env.NODE_ENV === "production") {
+  if (salt) {
+    if (isProduction && salt.length < 32) {
+      throw new Error(
+        "[ip] IP_HASH_SALT must be at least 32 characters in production. " +
+          `Current length: ${salt.length}. ` +
+          "Set a strong, random secret to prevent rainbow-table lookups.",
+      );
+    }
+    return salt;
+  }
+
+  if (isProduction) {
     throw new Error(
       "[ip] Missing IP_HASH_SALT in production. " +
-        "Set a strong, random secret to prevent rainbow-table lookups against stored hashes. " +
+        "Set a strong, random secret (≥32 characters) to prevent " +
+        "rainbow-table lookups against stored hashes. " +
         "The development fallback is not allowed in production.",
     );
   }

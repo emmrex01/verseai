@@ -15,6 +15,9 @@
  * - Cost-based throttling
  */
 
+import { createClient } from "@supabase/supabase-js";
+import { PostgresRateLimitStore } from "./postgres-rate-limit-store";
+
 // ---------------------------------------------------------------------------
 // Store interface
 // ---------------------------------------------------------------------------
@@ -243,16 +246,43 @@ export function getStore(): RateLimitStore {
       _store = new MemoryRateLimitStore();
       return _store;
 
-    case "postgres":
-      // PostgreSQL store is prepared as a migration file but not yet
-      // implemented as a TypeScript class. This will be wired up when
-      // the Supabase project is configured.
-      throw new Error(
-        "[rate-limit] PostgreSQL rate-limit store is not yet connected. " +
-          "The migration is prepared at supabase/migrations/. " +
-          "Connect the Supabase project and implement PostgresRateLimitStore " +
-          "to enable shared rate limiting.",
-      );
+    case "postgres": {
+      // PostgreSQL store uses the rate_limit_hit() RPC function from
+      // migration 0004. Requires a configured Supabase service-role client.
+      const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+      const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+      if (!supabaseUrl || !serviceKey) {
+        throw new Error(
+          "[rate-limit] PostgreSQL rate-limit store requires " +
+            "NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY. " +
+            "Configure your Supabase project to enable shared rate limiting.",
+        );
+      }
+
+      // Validate IP_HASH_SALT strength in production.
+      if (isProduction) {
+        const salt = process.env.IP_HASH_SALT;
+        if (!salt || salt.length < 32) {
+          throw new Error(
+            "[rate-limit] IP_HASH_SALT must be at least 32 characters in production. " +
+              `Current length: ${salt?.length ?? 0}. ` +
+              "Set a strong, random secret to prevent rainbow-table lookups.",
+          );
+        }
+      }
+
+      // Static imports are at the top of the file — use them directly.
+      // The imports are only reached when RATE_LIMIT_STORE=postgres, so the
+      // Supabase client is not instantiated for memory-store test runs.
+
+      const client = createClient(supabaseUrl, serviceKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+
+      _store = new PostgresRateLimitStore(client);
+      return _store;
+    }
 
     case "redis":
       throw new Error(

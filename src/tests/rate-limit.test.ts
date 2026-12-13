@@ -461,11 +461,13 @@ describe("getStore", () => {
     expect(() => getStore()).toThrow("not allowed in production");
   });
 
-  it("throws for postgres store (not yet connected)", () => {
+  it("throws for postgres store without Supabase config", () => {
     vi.stubEnv("NODE_ENV", "development");
     vi.stubEnv("RATE_LIMIT_STORE", "postgres");
+    delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
     resetStore();
-    expect(() => getStore()).toThrow("not yet connected");
+    expect(() => getStore()).toThrow("NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY");
   });
 
   it("throws for redis store (not yet implemented)", () => {
