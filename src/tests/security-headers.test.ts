@@ -9,7 +9,13 @@
  * rely on.
  */
 import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
-import { generateNonce, buildCspHeader } from "@/lib/api/security-headers";
+import {
+  generateNonce,
+  buildCspHeader,
+  buildNonceCspHeader,
+  buildStaticCspHeader,
+  isDynamicRoute,
+} from "@/lib/api/security-headers";
 
 // ---------------------------------------------------------------------------
 // Nonce generation
@@ -266,26 +272,192 @@ describe("proxy CSP integration", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Proxy matcher verification
+// Static CSP header (for statically generated pages)
 // ---------------------------------------------------------------------------
 
-describe("proxy matcher coverage for CSP", () => {
-  // These tests verify our understanding of which routes the proxy covers.
-  // The actual matcher is defined in proxy.ts and tested indirectly via
-  // the CSRF tests. Here we verify the CSP-specific behavior.
+describe("buildStaticCspHeader", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
 
-  test("CSP header should only be set on non-API routes", () => {
-    // The proxy logic: if (!request.nextUrl.pathname.startsWith("/api/"))
-    // This is a contract test — the actual behavior is in proxy.ts.
-    // API routes return JSON, not HTML, so nonces are irrelevant.
+  test("uses report-only header name", () => {
+    const { headerName } = buildStaticCspHeader();
+    expect(headerName).toBe("Content-Security-Policy-Report-Only");
+  });
+
+  test("does NOT include a nonce in script-src or style-src", () => {
+    const { headerValue } = buildStaticCspHeader();
+    expect(headerValue).not.toMatch(/nonce-/);
+  });
+
+  test("does NOT include strict-dynamic (useless without a nonce)", () => {
+    const { headerValue } = buildStaticCspHeader();
+    expect(headerValue).not.toContain("'strict-dynamic'");
+  });
+
+  test("includes unsafe-inline for scripts (required for static pages)", () => {
+    const { headerValue } = buildStaticCspHeader();
+    const scriptSrc = headerValue
+      .split(";")
+      .find((d) => d.trim().startsWith("script-src"))!;
+    expect(scriptSrc).toContain("'unsafe-inline'");
+  });
+
+  test("includes unsafe-inline for styles", () => {
+    const { headerValue } = buildStaticCspHeader();
+    const styleSrc = headerValue
+      .split(";")
+      .find((d) => d.trim().startsWith("style-src"))!;
+    expect(styleSrc).toContain("'unsafe-inline'");
+  });
+
+  test("shares restrictive directives with the nonce-based policy", () => {
+    const { headerValue: staticCsp } = buildStaticCspHeader();
+    const { headerValue: nonceCsp } = buildNonceCspHeader("test");
+
+    // Both should have the same restrictive directives
+    const sharedDirectives = [
+      "default-src 'self'",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "form-action 'self'",
+      "frame-ancestors 'none'",
+      "frame-src 'none'",
+      "font-src 'self'",
+    ];
+
+    for (const directive of sharedDirectives) {
+      expect(staticCsp).toContain(directive);
+      expect(nonceCsp).toContain(directive);
+    }
+  });
+
+  test("allows Supabase connections (same as nonce-based policy)", () => {
+    const { headerValue } = buildStaticCspHeader();
+    expect(headerValue).toContain("https://*.supabase.co");
+    expect(headerValue).toContain("wss://*.supabase.co");
+  });
+
+  test("produces a valid single-line header", () => {
+    const { headerValue } = buildStaticCspHeader();
+    expect(headerValue).not.toContain("\n");
+    expect(headerValue).not.toContain("\r");
+  });
+
+  test("all required security directives are present", () => {
+    const { headerValue } = buildStaticCspHeader();
+    const directives = headerValue.split(";").map((d) => d.trim().split(/\s+/)[0]);
+
+    const required = [
+      "default-src",
+      "script-src",
+      "style-src",
+      "img-src",
+      "font-src",
+      "connect-src",
+      "object-src",
+      "base-uri",
+      "form-action",
+      "frame-ancestors",
+      "frame-src",
+    ];
+
+    for (const dir of required) {
+      expect(directives).toContain(dir);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Route classification (isDynamicRoute)
+// ---------------------------------------------------------------------------
+
+describe("isDynamicRoute", () => {
+  test("classifies /app/* routes as dynamic", () => {
+    expect(isDynamicRoute("/app")).toBe(true);
+    expect(isDynamicRoute("/app/books/123")).toBe(true);
+    expect(isDynamicRoute("/app/settings")).toBe(true);
+    expect(isDynamicRoute("/app/welcome")).toBe(true);
+    expect(isDynamicRoute("/app/books/123/characters")).toBe(true);
+  });
+
+  test("classifies /auth/* routes as dynamic", () => {
+    expect(isDynamicRoute("/auth/callback")).toBe(true);
+    expect(isDynamicRoute("/auth/signout")).toBe(true);
+  });
+
+  test("classifies marketing pages as static", () => {
+    expect(isDynamicRoute("/")).toBe(false);
+    expect(isDynamicRoute("/pricing")).toBe(false);
+    expect(isDynamicRoute("/privacy")).toBe(false);
+    expect(isDynamicRoute("/terms")).toBe(false);
+  });
+
+  test("classifies /login and /signup as static", () => {
+    expect(isDynamicRoute("/login")).toBe(false);
+    expect(isDynamicRoute("/signup")).toBe(false);
+  });
+
+  test("classifies /tools/* pages as static", () => {
+    expect(isDynamicRoute("/tools/consistency-checker")).toBe(false);
+    expect(isDynamicRoute("/tools/word-counter")).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Nonce vs static CSP mutual exclusivity
+// ---------------------------------------------------------------------------
+
+describe("CSP strategy consistency", () => {
+  test("nonce CSP has strict-dynamic, static CSP does not", () => {
+    const { headerValue: nonceCsp } = buildNonceCspHeader("test");
+    const { headerValue: staticCsp } = buildStaticCspHeader();
+
+    expect(nonceCsp).toContain("'strict-dynamic'");
+    expect(staticCsp).not.toContain("'strict-dynamic'");
+  });
+
+  test("nonce CSP has nonce in script-src, static CSP does not", () => {
+    const nonce = "dGVzdA==";
+    const { headerValue: nonceCsp } = buildNonceCspHeader(nonce);
+    const { headerValue: staticCsp } = buildStaticCspHeader();
+
+    expect(nonceCsp).toContain(`'nonce-${nonce}'`);
+    expect(staticCsp).not.toMatch(/nonce-/);
+  });
+
+  test("both use report-only during rollout", () => {
+    const { headerName: nonceName } = buildNonceCspHeader("test");
+    const { headerName: staticName } = buildStaticCspHeader();
+
+    expect(nonceName).toBe("Content-Security-Policy-Report-Only");
+    expect(staticName).toBe("Content-Security-Policy-Report-Only");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Proxy route classification contract
+// ---------------------------------------------------------------------------
+
+describe("proxy CSP route classification", () => {
+  test("API routes get no CSP (they return JSON)", () => {
     const apiPaths = ["/api/books/123/analyze", "/api/billing/checkout"];
-    const pagePaths = ["/app", "/login", "/", "/pricing"];
-
     for (const path of apiPaths) {
       expect(path.startsWith("/api/")).toBe(true);
     }
-    for (const path of pagePaths) {
-      expect(path.startsWith("/api/")).toBe(false);
+  });
+
+  test("dynamic pages get nonce-based CSP", () => {
+    const dynamicPaths = ["/app", "/app/books/123", "/auth/callback"];
+    for (const path of dynamicPaths) {
+      expect(isDynamicRoute(path)).toBe(true);
+    }
+  });
+
+  test("static pages get static CSP", () => {
+    const staticPaths = ["/", "/login", "/signup", "/pricing", "/tools/word-counter"];
+    for (const path of staticPaths) {
+      expect(isDynamicRoute(path)).toBe(false);
     }
   });
 });

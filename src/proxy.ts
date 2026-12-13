@@ -4,7 +4,12 @@ import { validateCsrf } from "@/lib/api/csrf";
 import { getClientIp, hashIp, hashUserId } from "@/lib/api/ip";
 import { getAllowedOrigin } from "@/lib/api/origin";
 import { checkRateLimit } from "@/lib/api/rate-limit";
-import { buildCspHeader, generateNonce } from "@/lib/api/security-headers";
+import {
+  buildNonceCspHeader,
+  buildStaticCspHeader,
+  generateNonce,
+  isDynamicRoute,
+} from "@/lib/api/security-headers";
 
 // ---------------------------------------------------------------------------
 // CORS helpers
@@ -49,9 +54,14 @@ export async function proxy(request: NextRequest) {
   const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
   if (!url || !key) return NextResponse.next();
 
-  // Generate a per-request CSP nonce. Next.js reads it from the x-nonce
-  // request header and automatically applies it to framework scripts and
-  // styles during server-side rendering.
+  // Generate a per-request CSP nonce for dynamically rendered pages.
+  // Next.js reads it from the x-nonce request header and injects
+  // nonce="..." attributes on framework scripts and styles during SSR.
+  //
+  // For statically generated pages (pre-built at build time), the nonce
+  // has no effect — Next.js serves the frozen HTML without modification.
+  // The nonce is still generated and set (it's cheap) but the CSP header
+  // for static pages uses 'unsafe-inline' instead of 'nonce-{value}'.
   const nonce = generateNonce();
   const requestHeaders = new Headers(request.headers);
   requestHeaders.set("x-nonce", nonce);
@@ -134,13 +144,26 @@ export async function proxy(request: NextRequest) {
     return NextResponse.redirect(login);
   }
 
-  // Apply nonce-based CSP to page responses. API routes get the static CSP
-  // from next.config.ts instead (they return JSON, not HTML, so nonces are
-  // irrelevant). The nonce-based CSP is strictly stronger than the static
-  // fallback — see src/lib/api/security-headers.ts.
-  if (!request.nextUrl.pathname.startsWith("/api/")) {
-    const csp = buildCspHeader(nonce);
-    response.headers.set(csp.headerName, csp.headerValue);
+  // Apply the correct CSP strategy based on rendering mode.
+  // API routes return JSON and don't need CSP.
+  // CSP is emitted ONLY here (not in next.config.ts) to avoid header
+  // duplication — browsers enforce the intersection of multiple CSP
+  // headers, which could block resources if policies differ.
+  const pathname = request.nextUrl.pathname;
+  if (!pathname.startsWith("/api/")) {
+    if (isDynamicRoute(pathname)) {
+      // Dynamic pages: nonce-based CSP. Next.js SSR injects nonce
+      // attributes on <script> and <style> tags, so the nonce in the
+      // CSP header matches the nonce in the HTML.
+      const csp = buildNonceCspHeader(nonce);
+      response.headers.set(csp.headerName, csp.headerValue);
+    } else {
+      // Static pages: CSP with 'unsafe-inline'. Their HTML is pre-built
+      // at build time — no nonce attributes exist in the frozen HTML,
+      // so a nonce-based policy would block all scripts if enforced.
+      const csp = buildStaticCspHeader();
+      response.headers.set(csp.headerName, csp.headerValue);
+    }
   }
 
   return response;
@@ -155,10 +178,10 @@ export const config = {
     // The negative lookahead requires end-of-string or "/" after the exempt name
     // so that e.g. /api/free-check-admin is NOT accidentally excluded.
     "/api/((?!stripe/webhook(?:$|/)|free-check(?:$|/)).*)",
-    // Marketing and tool pages — included so the proxy can inject CSP nonces
-    // and Next.js can automatically apply them to framework scripts.
+    // Marketing and tool pages — included so the proxy can apply the static
+    // CSP header and refresh Supabase session cookies.
     // Static assets (_next/static, _next/image, favicon.ico) are excluded
-    // because they don't need CSP nonces.
+    // because they don't need CSP headers.
     {
       source: "/((?!api|_next/static|_next/image|favicon\\.ico).*)",
       missing: [
