@@ -5,15 +5,12 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { Button, Card } from "@/components/ui";
-
-function safeNext(value: string | null, fallback: string) {
-  return value && value.startsWith("/") && !value.startsWith("//") ? value : fallback;
-}
+import { safeRedirectPath } from "@/lib/safe-redirect";
 
 export function AuthForm({ mode }: { mode: "login" | "signup" }) {
   const params = useSearchParams();
   const plan = params.get("plan");
-  const next = safeNext(params.get("next"), plan ? `/app/billing?plan=${encodeURIComponent(plan)}` : "/app");
+  const next = safeRedirectPath(params.get("next"), plan ? `/app/billing?plan=${encodeURIComponent(plan)}` : "/app");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
