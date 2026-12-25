@@ -162,21 +162,25 @@ describe("Ownership failure prevents privileged operations", () => {
     await expect(deleteBook(form)).rejects.toThrow("REDIRECT:/app");
     expect(h.adminClients).toBe(0);
   });
+});
 
-  it("deleteBook stays scoped to the caller even with no database rule", async () => {
+describe("Owner paths still work", () => {
+  beforeEach(() => {
+    state.tables.manuscript_versions = [{ id: "v1", book_id: "book-b", owner_id: B.id }];
+  });
+
+  it("deleteBook removes the owner's files and rows", async () => {
+    state.user = B;
+    state.tables.books = [bookOfB];
     const { deleteBook } = await import("@/app/app/actions");
     const form = new FormData();
     form.set("bookId", "book-b");
     form.set("confirm", "Secret Draft");
     await expect(deleteBook(form)).rejects.toThrow("REDIRECT:/app?deleted=1");
-    const removed = state.calls.find((c) => c.op === "storage.remove");
-    expect(removed?.target).toBe("user-a/book-b/v1.docx");
-    const del = state.calls.find((c) => c.op === "delete");
-    expect(del?.filters).toEqual([["id", "book-b"], ["owner_id", "user-a"]]);
+    expect(state.calls.find((c) => c.op === "storage.remove")?.target).toBe("user-b/book-b/v1.docx");
+    expect(state.calls.find((c) => c.op === "delete")?.filters).toEqual([["id", "book-b"], ["owner_id", "user-b"]]);
   });
-});
 
-describe("Owner paths still work", () => {
   it("POST analyze queues a run for the owner", async () => {
     state.user = B;
     state.tables.books = [bookOfB];
@@ -246,5 +250,69 @@ describe("GET /auth/callback redirects", () => {
 
   it("goes to the login error page when the code is rejected", async () => {
     expect(await go("/app", "bad")).toBe("https://verse.test/login?error=auth");
+  });
+});
+
+describe("Application owner filters hold with no database rule", () => {
+  beforeEach(() => {
+    state.user = A;
+    state.tables.books = [bookOfB];
+  });
+
+  it("POST ask on User B's book is refused before any AI call", async () => {
+    const { POST } = await import("@/app/api/books/[bookId]/ask/route");
+    const res = await POST(post({ question: "Who is the villain?" }), ctx({ bookId: "book-b" }));
+    expect(res.status).toBe(404);
+    expect(h.ask).not.toHaveBeenCalled();
+    expect(h.adminClients).toBe(0);
+  });
+
+  it("POST manuscript on User B's book never creates a service-role client", async () => {
+    const { POST } = await import("@/app/api/books/[bookId]/manuscript/route");
+    const res = await POST(post(), ctx({ bookId: "book-b" }));
+    expect(res.status).toBe(404);
+    expect(h.adminClients).toBe(0);
+  });
+
+  it("PATCH on User B's issue is refused and touches no dismissals", async () => {
+    state.tables.issues = [{ id: "i1", owner_id: B.id, book_id: "book-b", fingerprint: "f" }];
+    const { PATCH } = await import("@/app/api/issues/[issueId]/route");
+    const res = await PATCH(post({ status: "dismissed" }, "PATCH"), ctx({ issueId: "i1" }));
+    expect(res.status).toBe(404);
+    expect(state.calls.map((c) => c.target)).toEqual(["issues"]);
+  });
+
+  it("PATCH by the owner scopes the dismissal delete by owner", async () => {
+    state.tables.issues = [{ id: "i1", owner_id: A.id, book_id: "book-a", fingerprint: "f" }];
+    const { PATCH } = await import("@/app/api/issues/[issueId]/route");
+    const res = await PATCH(post({ status: "open" }, "PATCH"), ctx({ issueId: "i1" }));
+    expect(res.status).toBe(200);
+    expect(state.calls.find((c) => c.op === "delete")?.filters).toContainEqual(["owner_id", "user-a"]);
+  });
+
+  it("deleteBook on User B's book deletes no rows or files", async () => {
+    const { deleteBook } = await import("@/app/app/actions");
+    const form = new FormData();
+    form.set("bookId", "book-b");
+    form.set("confirm", "Secret Draft");
+    await expect(deleteBook(form)).rejects.toThrow("REDIRECT:/app");
+    expect(h.adminClients).toBe(0);
+  });
+});
+
+describe("A book pointing at another user's manuscript version", () => {
+  beforeEach(() => {
+    state.user = A;
+    state.tables.books = [{ id: "book-a", owner_id: A.id, current_version_id: "v-of-b", title: "Mine" }];
+    state.tables.manuscript_versions = [{ id: "v-of-b", book_id: "book-b", owner_id: B.id }];
+    state.tables.chapters = [{ id: "c1", version_id: "v-of-b", book_id: "book-b", owner_id: B.id, idx: 0, word_count: 500, content_hash: "h" }];
+  });
+
+  it.each(["analyze", "report"] as const)("POST %s reads no chapters and queues nothing", async (kind) => {
+    const mod = kind === "analyze" ? await import("@/app/api/books/[bookId]/analyze/route") : await import("@/app/api/books/[bookId]/report/route");
+    const res = await mod.POST(post(), ctx({ bookId: "book-a" }));
+    expect(res.status).toBe(404);
+    expect(state.calls.map((c) => c.target)).not.toContain("chapters");
+    expect(writes()).toEqual([]);
   });
 });

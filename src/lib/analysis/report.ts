@@ -140,11 +140,11 @@ export async function runReport(
   await setStage("Reading your manuscript", 5);
 
   const { data: book } = await db.from("books").select("title, genre, kind").eq("id", run.book_id).single();
-  let q = db.from("chapters").select("id, idx, title, metrics").eq("version_id", run.version_id);
+  let q = db.from("chapters").select("id, idx, title, metrics").eq("version_id", run.version_id).eq("book_id", run.book_id);
   if (run.chapter_limit !== null) q = q.lte("idx", run.chapter_limit);
   const [{ data: chapterRows }, { count: totalChapters }] = await Promise.all([
     q.order("idx"),
-    db.from("chapters").select("id", { count: "exact", head: true }).eq("version_id", run.version_id),
+    db.from("chapters").select("id", { count: "exact", head: true }).eq("version_id", run.version_id).eq("book_id", run.book_id),
   ]);
 
   const chapters: Loaded["chapters"] = [];
@@ -154,8 +154,8 @@ export async function runReport(
   }
 
   const [{ data: entities }, { data: issues }] = await Promise.all([
-    db.from("entities").select("name, type, role, summary").eq("book_id", run.book_id).order("mention_count", { ascending: false }).limit(40),
-    db.from("issues").select("title, severity, category").eq("book_id", run.book_id).eq("status", "open").limit(60),
+    db.from("entities").select("name, type, role, summary").eq("book_id", run.book_id).eq("owner_id", run.owner_id).order("mention_count", { ascending: false }).limit(40),
+    db.from("issues").select("title, severity, category").eq("book_id", run.book_id).eq("owner_id", run.owner_id).eq("status", "open").limit(60),
   ]);
   const bible = (entities ?? []).map((e) => `- ${e.name} (${e.role ?? e.type}): ${e.summary ?? ""}`).join("\n");
   const issueList = (issues ?? []).map((i) => `- [${i.severity}] ${i.category}: ${i.title}`).join("\n");

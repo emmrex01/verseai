@@ -19,7 +19,7 @@ export async function POST(request: Request, ctx: RouteContext<"/api/books/[book
   const parsed = Body.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: "Ask a question between 3 and 500 characters." }, { status: 400 });
 
-  const { data: book } = await supabase.from("books").select("id, current_version_id").eq("id", bookId).maybeSingle();
+  const { data: book } = await supabase.from("books").select("id, current_version_id").eq("id", bookId).eq("owner_id", auth.user.id).maybeSingle();
   if (!book) return NextResponse.json({ error: "Book not found." }, { status: 404 });
   if (!book.current_version_id) return NextResponse.json({ error: "Upload a manuscript first." }, { status: 400 });
 

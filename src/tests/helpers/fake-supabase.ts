@@ -47,6 +47,13 @@ export function fakeClient(state: FakeState, client: "user" | "admin") {
       order: () => q,
       limit: () => q,
       gte: () => q,
+      lte: () => q,
+      range: () => q,
+      neq(col: string, value: unknown) {
+        call.filters.push([`${col}!`, value]);
+        tests.push((r) => r[col] !== value);
+        return q;
+      },
       eq(col: string, value: unknown) {
         call.filters.push([col, value]);
         tests.push((r) => r[col] === value);

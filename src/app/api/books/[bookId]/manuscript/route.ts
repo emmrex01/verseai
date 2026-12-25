@@ -17,8 +17,8 @@ export async function POST(request: Request, ctx: RouteContext<"/api/books/[book
   if (!auth.user) return NextResponse.json({ error: "Sign in to upload a manuscript." }, { status: 401 });
   const user = auth.user;
 
-  // RLS guarantees this only returns the user's own book.
-  const { data: book } = await supabase.from("books").select("id").eq("id", bookId).maybeSingle();
+  // RLS limits this to the user's own books; the owner filter is a second check.
+  const { data: book } = await supabase.from("books").select("id").eq("id", bookId).eq("owner_id", user.id).maybeSingle();
   if (!book) return NextResponse.json({ error: "Book not found." }, { status: 404 });
 
   const form = await request.formData();

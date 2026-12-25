@@ -52,7 +52,7 @@ export async function deleteBook(formData: FormData) {
   const { supabase, user } = await requireUser();
   const bookId = String(formData.get("bookId") ?? "");
   const confirm = String(formData.get("confirm") ?? "");
-  const { data: book } = await supabase.from("books").select("id, title").eq("id", bookId).maybeSingle();
+  const { data: book } = await supabase.from("books").select("id, title").eq("id", bookId).eq("owner_id", user.id).maybeSingle();
   if (!book) redirect("/app");
   if (confirm.trim() !== book.title.trim()) redirect(`/app/books/${bookId}/settings?error=confirm`);
 

@@ -28,10 +28,15 @@ async function prepare(db: SupabaseClient, admin: SupabaseClient, userId: string
     return { ok: false, reason: "no_manuscript", message: "Upload a manuscript first." };
   }
 
+  // Authors can write current_version_id through the API (the "own books" RLS
+  // policy covers every column), so the pointer alone proves nothing.
+  const { data: version } = await admin.from("manuscript_versions").select("id").eq("id", book.current_version_id).eq("book_id", bookId).eq("owner_id", userId).maybeSingle();
+  if (!version) return { ok: false, reason: "no_manuscript", message: "Upload a manuscript first." };
+
   const { data: active } = await admin.from("analysis_runs").select("id").eq("book_id", bookId).in("status", ["queued", "running"]).limit(1);
   if (active?.length) return { ok: false, reason: "in_progress", message: "Verse is already working on this book. Try again when it finishes." };
 
-  const { data: chapterRows } = await admin.from("chapters").select("idx, content_hash, word_count").eq("version_id", book.current_version_id).order("idx");
+  const { data: chapterRows } = await admin.from("chapters").select("idx, content_hash, word_count").eq("version_id", book.current_version_id).eq("book_id", bookId).order("idx");
   const all = chapterRows ?? [];
   const allowance = await getAllowance(db, userId);
 

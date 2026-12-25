@@ -65,7 +65,7 @@ export async function runAnalysis(db: SupabaseClient, run: RunRow): Promise<void
   if (bookErr) throw new Error(bookErr.message);
   const ctx: BookContext = { title: book.title, genre: book.genre, kind: book.kind };
 
-  let chapterQuery = db.from("chapters").select("id, idx, title, word_count, content_hash").eq("version_id", run.version_id);
+  let chapterQuery = db.from("chapters").select("id, idx, title, word_count, content_hash").eq("version_id", run.version_id).eq("book_id", run.book_id);
   if (run.chapter_limit !== null) chapterQuery = chapterQuery.lte("idx", run.chapter_limit);
   const { data: chapters, error: chErr } = await chapterQuery.order("idx");
   if (chErr) throw new Error(chErr.message);
@@ -143,7 +143,7 @@ export async function runAnalysis(db: SupabaseClient, run: RunRow): Promise<void
     };
   });
 
-  const { data: dismissed } = await db.from("issue_dismissals").select("fingerprint").eq("book_id", run.book_id);
+  const { data: dismissed } = await db.from("issue_dismissals").select("fingerprint").eq("book_id", run.book_id).eq("owner_id", run.owner_id);
   const dismissedSet = new Set((dismissed ?? []).map((d) => d.fingerprint));
   const issues: Issue[] = sortIssues([...contradictions.issues, ...timeline.issues, ...threads.issues, ...findPacingNotes(pacingInput)]);
 
